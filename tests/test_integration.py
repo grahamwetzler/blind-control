@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import json
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -14,9 +15,11 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.blind_control.const import DEFAULTS, DOMAIN
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.core import Context, HomeAssistant, ServiceCall
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import Context, CoreState, HomeAssistant, ServiceCall
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.json import json_bytes
 from homeassistant.util import dt as dt_util
 
 COVER = "cover.living_room"
@@ -885,3 +888,222 @@ async def test_manual_move_replaces_manual_override_after_priority_change(
     assert controller.override.position == 60
     assert controller.override.priority == 0
     assert len(calls) == 1
+
+
+# ------------------------------------------------- stored data stays raw JSON
+
+
+def _assert_serializable(entry) -> None:
+    """The entry (as HA stores it) must serialise, or core.config_entries can't save."""
+    for sub in entry.subentries.values():
+        json.dumps(dict(sub.data))
+    json_bytes(entry.as_dict())
+
+
+LOW_LIGHT = "binary_sensor.low_brightness_south"
+
+
+@pytest.mark.parametrize("for_", [{"minutes": 10}, "00:10:00"])
+@pytest.mark.parametrize("kind", ["rule", "oversteer"])
+async def test_subentry_flow_with_for_keeps_data_serializable(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory, kind: str, for_
+) -> None:
+    """Regression: validating a `for:` condition must not store a timedelta."""
+    do_setup, calls = setup
+    # Sun control on (oversteers need it), but the window faces away from the sun.
+    entry = await do_setup(
+        options=_options(sun_mode="restrict", azimuth=0, azimuth_left=10, azimuth_right=10)
+    )
+    hass.states.async_set(LOW_LIGHT, "off")
+    conditions = [{"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": for_}]
+    if kind == "rule":
+        user_input = {
+            "name": "Dim",
+            "action": "position",
+            "position": 30,
+            "start": {"kind": "none", "offset": 0},
+            "end": {"kind": "none", "offset": 0},
+            "weekdays": [],
+            "conditions": conditions,
+            "order": 10,
+            "priority": 0,
+            "reset_override": False,
+        }
+    else:
+        user_input = {
+            "name": "Dim",
+            "conditions": conditions,
+            "position": 30,
+            "only_when_sun_in_window": False,
+            "order": 10,
+        }
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, kind), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()  # reloads the entry (controller async_setup)
+
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+
+    # The condition still works: only after 10 minutes of low light.
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    hass.states.async_set(LOW_LIGHT, "on")
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    freezer.tick(timedelta(minutes=5, seconds=30))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    freezer.tick(timedelta(minutes=5, seconds=30))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == kind
+    assert calls[-1].data["position"] == 30
+
+    # Editing it keeps the data raw too.
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, kind), context={"source": "reconfigure", "subentry_id": sub.subentry_id}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**user_input, "position": 25}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    await hass.async_block_till_done()
+    assert entry.subentries[sub.subentry_id].data["conditions"] == conditions
+    _assert_serializable(entry)
+
+
+async def test_setup_keeps_stored_conditions_serializable(hass: HomeAssistant, setup) -> None:
+    """Regression: loading a subentry must not rewrite its conditions in memory."""
+    do_setup, _ = setup
+    conditions = [
+        {"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": {"minutes": 10}},
+        {
+            "condition": "or",
+            "conditions": [
+                {"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": "00:10:00"},
+                {"condition": "template", "value_template": "{{ false }}"},
+            ],
+        },
+    ]
+    entry = await do_setup(subentries=[rule("Dim", 30, conditions=conditions)])
+    assert entry.runtime_data._checkers  # conditions compiled
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    _assert_serializable(entry)
+
+
+# --------------------------------------------- restart reconciles positions
+
+
+async def test_restart_drives_cover_left_away_from_target(hass: HomeAssistant, setup) -> None:
+    """Regression: stored last_commanded == target must not hide a cover elsewhere."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    assert calls[-1].data["position"] == 0
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.last_commanded == 0
+    assert [c.data["position"] for c in calls] == [0]
+
+
+async def test_ha_start_drives_cover_left_away_from_target(
+    hass: HomeAssistant, setup, hass_storage
+) -> None:
+    """Same as above, but reconciled when Home Assistant finishes starting."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    calls.clear()
+    hass.set_state(CoreState.not_running)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [0]
+
+
+async def test_restart_leaves_cover_under_manual_override(hass: HomeAssistant, setup) -> None:
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    hass.states.async_set(
+        COVER, "open", {"current_position": 70, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    calls.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+
+
+async def test_restart_respects_min_delta(hass: HomeAssistant, setup) -> None:
+    """A cover within min_delta of the target was deliberately left alone."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Mostly", 40)], options=_options(min_delta=5))
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 43, "supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+
+
+async def test_subentry_flow_with_template_keeps_data_serializable(
+    hass: HomeAssistant, setup
+) -> None:
+    """Regression: a template condition must not be stored as a Template object."""
+    do_setup, _ = setup
+    entry = await do_setup()
+    conditions = [{"condition": "template", "value_template": "{{ is_state('sun.sun', 'x') }}"}]
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "oversteer"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Tpl",
+            "conditions": conditions,
+            "position": 30,
+            "only_when_sun_in_window": False,
+            "order": 10,
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+
+
+async def test_subentry_flow_rejects_invalid_conditions(hass: HomeAssistant, setup) -> None:
+    do_setup, _ = setup
+    entry = await do_setup()
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "oversteer"), context={"source": "user"}
+    )
+    with pytest.raises(InvalidData):
+        await hass.config_entries.subentries.async_configure(
+            result["flow_id"],
+            {
+                "name": "Bad",
+                "conditions": [{"condition": "state", "entity_id": LOW_LIGHT, "for": "nope"}],
+                "position": 30,
+                "only_when_sun_in_window": False,
+                "order": 10,
+            },
+        )

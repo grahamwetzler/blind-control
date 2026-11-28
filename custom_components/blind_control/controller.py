@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+import copy
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -318,8 +319,11 @@ class BlindController:
             if not (conds := sub.data.get(CONF_CONDITIONS)):
                 continue
             try:
+                # Validate a deep copy: the subentry data must stay raw and
+                # JSON-serialisable (no timedelta for `for:`, no Template
+                # objects), or HA can no longer save any config entry.
                 validated = await condition.async_validate_conditions_config(
-                    self.hass, cv.CONDITIONS_SCHEMA(list(conds))
+                    self.hass, cv.CONDITIONS_SCHEMA(copy.deepcopy(list(conds)))
                 )
                 self._checkers[sub_id] = await condition.async_conditions_from_config(
                     self.hass, validated, LOGGER, f"{self.entry.title}: {sub.title}"
@@ -359,14 +363,14 @@ class BlindController:
 
         if self.hass.is_running:
             self._started = True
-            self.evaluate("setup")
+            self.evaluate("setup", reconcile=True)
         else:
             self.evaluate("setup")
 
             @callback
             def _on_started(_: Event) -> None:
                 self._started = True
-                self.evaluate("home_assistant_started")
+                self.evaluate("home_assistant_started", reconcile=True)
 
             self._unsubs.append(
                 self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
@@ -448,8 +452,14 @@ class BlindController:
         )
 
     @callback
-    def evaluate(self, trigger: str, *, apply: bool = True, force: bool = False) -> None:
-        """Re-evaluate, drive the covers and schedule the next evaluation."""
+    def evaluate(
+        self, trigger: str, *, apply: bool = True, force: bool = False, reconcile: bool = False
+    ) -> None:
+        """Re-evaluate, drive the covers and schedule the next evaluation.
+
+        With ``reconcile`` (on start), covers found away from the target are
+        driven even if the stored last command already equals the target.
+        """
         now = dt_util.now()
         inputs = self._inputs()
         decision = evaluate(self.config, inputs, now, self.sun, self.tz)
@@ -473,7 +483,7 @@ class BlindController:
         self.decision = decision
 
         if apply and self._started:
-            self._apply(decision, force=force)
+            self._apply(decision, force=force, reconcile=reconcile)
 
         baseline = (
             decision.position
@@ -535,7 +545,7 @@ class BlindController:
     # ----------------------------------------------------------------- apply
 
     @callback
-    def _apply(self, decision: Decision, *, force: bool) -> None:
+    def _apply(self, decision: Decision, *, force: bool, reconcile: bool = False) -> None:
         target = decision.position
         if target is None:  # disabled: stop driving the covers
             self._pending.clear()
@@ -554,7 +564,39 @@ class BlindController:
             self.last_commanded = target
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
+        elif reconcile:
+            self._queue_misplaced(target)
         self._drive_pending()
+
+    @callback
+    def _queue_misplaced(self, target: int) -> None:
+        """Queue settled covers that are not at the target.
+
+        ``last_commanded`` is restored from storage, so it can equal the target
+        while a cover sits elsewhere (moved while HA was down, or a command
+        lost on restart). Covers that are moving, or within ``min_delta`` of
+        the target (deliberately left alone), are not touched.
+        """
+        for entity_id in self.covers:
+            if entity_id in self._pending:
+                continue
+            state = self.hass.states.get(entity_id)
+            if state is None or state.state in MOVING_STATES:
+                continue
+            if (current := cover_position(state)) is None:
+                continue
+            features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0))
+            positionable = bool(features & CoverEntityFeature.SET_POSITION)
+            goal = target if positionable else (100 if target >= 50 else 0)
+            if abs(current - goal) > DELIVERY_TOLERANCE and is_move(self.config, current, goal):
+                LOGGER.debug(
+                    "%s: %s is at %s%%, not %s%%; driving it",
+                    self.entry.title,
+                    entity_id,
+                    current,
+                    goal,
+                )
+                self._pending[entity_id] = target
 
     @callback
     def _drive_pending(self) -> None:
