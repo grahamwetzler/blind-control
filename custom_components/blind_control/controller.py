@@ -260,6 +260,8 @@ class BlindController:
         self._owned: set[str] = set()
         # Covers commanded (at _last_sent) whose movement is not observed yet.
         self._awaiting: set[str] = set()
+        # Covers without a position at start, reconciled when they report one.
+        self._unreconciled: set[str] = set()
 
         # Derived state
         self.decision: Decision | None = None
@@ -565,25 +567,28 @@ class BlindController:
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
         elif reconcile:
-            self._queue_misplaced(target)
+            self._queue_misplaced(target, self.covers)
         self._drive_pending()
 
     @callback
-    def _queue_misplaced(self, target: int) -> None:
+    def _queue_misplaced(self, target: int, covers: list[str]) -> None:
         """Queue settled covers that are not at the target.
 
         ``last_commanded`` is restored from storage, so it can equal the target
         while a cover sits elsewhere (moved while HA was down, or a command
         lost on restart). Covers that are moving, or within ``min_delta`` of
-        the target (deliberately left alone), are not touched.
+        the target (deliberately left alone), are not touched. Covers without
+        a position yet are reconciled when they first report one.
         """
-        for entity_id in self.covers:
+        for entity_id in covers:
+            self._unreconciled.discard(entity_id)
             if entity_id in self._pending:
                 continue
             state = self.hass.states.get(entity_id)
-            if state is None or state.state in MOVING_STATES:
+            if state is not None and state.state in MOVING_STATES:
                 continue
             if (current := cover_position(state)) is None:
+                self._unreconciled.add(entity_id)
                 continue
             features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0))
             positionable = bool(features & CoverEntityFeature.SET_POSITION)
@@ -760,10 +765,30 @@ class BlindController:
                 self.evaluate("manual change outranked by override", force=True)
             return
 
+        # First position of a cover that had none when we started.
+        if entity_id in self._unreconciled and self._started:
+            self._reconcile_late(entity_id)
+
         # Settled, came back online, or moved by us: deliver anything pending
         # (e.g. a target that changed while the cover was moving).
         if self._pending and self._started:
             self._drive_pending()
+
+    @callback
+    def _reconcile_late(self, entity_id: str) -> None:
+        """Reconcile a cover that had no position when we started."""
+        d = self.decision
+        if d is None or d.position is None:
+            self._unreconciled.discard(entity_id)
+            return
+        if (
+            d.source is Source.OVERRIDE
+            and d.override is not None
+            and d.override.source is OverrideSource.MANUAL
+        ):
+            self._unreconciled.discard(entity_id)
+            return
+        self._queue_misplaced(d.position, [entity_id])
 
     # ------------------------------------------------------------- overrides
 

@@ -1107,3 +1107,45 @@ async def test_subentry_flow_rejects_invalid_conditions(hass: HomeAssistant, set
                 "order": 10,
             },
         )
+
+
+@pytest.mark.parametrize("initial", ["unavailable", None])
+async def test_restart_drives_cover_that_reports_later(
+    hass: HomeAssistant, setup, initial: str | None
+) -> None:
+    """A cover without a position at start is reconciled once it reports one."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    if initial is None:
+        hass.states.async_remove(COVER)
+    else:
+        hass.states.async_set(COVER, initial, {"supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [0]
+    assert entry.runtime_data.override is None
+
+
+async def test_late_cover_under_manual_override_is_left_alone(hass: HomeAssistant, setup) -> None:
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    hass.states.async_set(
+        COVER, "open", {"current_position": 70, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "unavailable", {"supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 70, "supported_features": FEATURES})
+    await hass.async_block_till_done()
+    assert not calls
