@@ -1149,3 +1149,35 @@ async def test_late_cover_under_manual_override_is_left_alone(hass: HomeAssistan
     hass.states.async_set(COVER, "open", {"current_position": 70, "supported_features": FEATURES})
     await hass.async_block_till_done()
     assert not calls
+
+
+async def test_reconciled_command_is_tracked_as_last_commanded(hass: HomeAssistant, setup) -> None:
+    """Regression: a reconcile within min_delta of the old command must not look manual."""
+    do_setup, _ = setup
+    entry = await do_setup(
+        subentries=[rule("Mostly", 45)], options=_options(min_delta=10, tolerance=3)
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+
+    # A cover whose updates carry fresh contexts and report the final position
+    # while still moving.
+    hass.services.async_remove("cover", "set_cover_position")
+    sent: list[ServiceCall] = []
+
+    async def set_position(call: ServiceCall) -> None:
+        sent.append(call)
+        pos = call.data["position"]
+        attrs = {"current_position": pos, "supported_features": FEATURES}
+        hass.states.async_set(COVER, "closing", attrs, context=Context())
+        hass.states.async_set(COVER, "open", attrs, context=Context())
+
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in sent] == [45]
+    controller = entry.runtime_data
+    assert controller.last_commanded == 45
+    assert controller.override is None

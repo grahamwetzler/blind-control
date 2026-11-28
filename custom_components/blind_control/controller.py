@@ -602,6 +602,8 @@ class BlindController:
                     goal,
                 )
                 self._pending[entity_id] = target
+                # Track what we send, so manual detection recognises its arrival.
+                self.last_commanded = target
 
     @callback
     def _drive_pending(self) -> None:
