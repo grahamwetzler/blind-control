@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import copy
 from typing import Any
 
 from homeassistant.components.cover import DOMAIN as COVER_DOMAIN
@@ -100,6 +101,20 @@ def _select(options: list[str], key: str, multiple: bool = False) -> selector.Se
             mode=selector.SelectSelectorMode.DROPDOWN,
         )
     )
+
+
+class _RawConditionSelector(selector.ConditionSelector):
+    """Condition selector that validates but returns the conditions as entered.
+
+    HA's selector returns the validated conditions, in which e.g. `for:` is a
+    timedelta. The flow stores its input as subentry data, which must stay
+    JSON-serialisable or HA can no longer save any config entry.
+    """
+
+    def __call__(self, data: Any) -> Any:
+        """Validate a copy of the selection and return the original."""
+        super().__call__(copy.deepcopy(data))
+        return data
 
 
 COVERS_SELECTOR = selector.EntitySelector(
@@ -290,7 +305,7 @@ RULE_SCHEMA = vol.Schema(
         vol.Optional(CONF_WEEKDAYS, default=[]): _select(
             list(WEEKDAY_NAMES), CONF_WEEKDAYS, multiple=True
         ),
-        vol.Optional(CONF_CONDITIONS): selector.ConditionSelector(),
+        vol.Optional(CONF_CONDITIONS): _RawConditionSelector(),
         vol.Required(CONF_ORDER, default=10): _number(0, 1000, 1),
         vol.Required(CONF_PRIORITY, default=0): _number(0, 100, 1),
         vol.Required(CONF_RESET_OVERRIDE, default=False): selector.BooleanSelector(),
@@ -300,7 +315,7 @@ RULE_SCHEMA = vol.Schema(
 OVERSTEER_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_NAME): selector.TextSelector(),
-        vol.Required(CONF_CONDITIONS): selector.ConditionSelector(),
+        vol.Required(CONF_CONDITIONS): _RawConditionSelector(),
         vol.Required(CONF_POSITION, default=100): _percent(),
         vol.Required(CONF_ONLY_IN_SUN, default=True): selector.BooleanSelector(),
         vol.Required(CONF_ORDER, default=10): _number(0, 1000, 1),
@@ -312,7 +327,11 @@ async def _validate_conditions(hass: HomeAssistant, data: Mapping[str, Any]) -> 
     if not (conds := data.get(CONF_CONDITIONS)):
         return {}
     try:
-        await condition.async_validate_conditions_config(hass, cv.CONDITIONS_SCHEMA(list(conds)))
+        # Validate a deep copy so no validator can normalise (e.g. `for:` to a
+        # timedelta) the user_input that is stored as subentry data.
+        await condition.async_validate_conditions_config(
+            hass, cv.CONDITIONS_SCHEMA(copy.deepcopy(list(conds)))
+        )
     except (HomeAssistantError, vol.Invalid):
         return {CONF_CONDITIONS: "invalid_conditions"}
     return {}

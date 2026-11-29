@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping
+import copy
 from dataclasses import replace
 from datetime import datetime, time, timedelta
 from typing import Any
@@ -259,6 +260,20 @@ class BlindController:
         self._owned: set[str] = set()
         # Covers commanded (at _last_sent) whose movement is not observed yet.
         self._awaiting: set[str] = set()
+        # Covers without a settled position at start, reconciled when they
+        # report one.
+        self._unreconciled: set[str] = set()
+        # Covers moving, not by us, with no settled baseline to compare with
+        # (e.g. moving at start): checked for a manual move when they settle.
+        self._unowned_moving: set[str] = set()
+        # Goal a cover moving at start was last sent before the restart: arriving
+        # there completes our own command, not a manual move.
+        self._inflight: dict[str, int] = {}
+        # Goal each cover was last sent (0/100 for open/close-only covers), for
+        # manual detection. Reset when the whole group is commanded; until then
+        # it may differ from last_commanded, which stays the group baseline
+        # (e.g. one cover reconciled on start, the others left within min_delta).
+        self._commanded: dict[str, int] = {}
 
         # Derived state
         self.decision: Decision | None = None
@@ -284,6 +299,7 @@ class BlindController:
 
     async def async_setup(self) -> None:
         """Load state, compile conditions and start listening."""
+        inflight_before: dict[str, int] = {}
         if stored := await self._store.async_load():
             self.enabled = stored.get("enabled", True)
             self.sun_enabled = stored.get("sun_enabled", True)
@@ -298,6 +314,12 @@ class BlindController:
             self._pending = {
                 c: int(t) for c, t in (stored.get("pending") or {}).items() if c in self.covers
             }
+            self._commanded = {
+                c: int(t) for c, t in (stored.get("commanded") or {}).items() if c in self.covers
+            }
+            inflight_before = {
+                c: int(t) for c, t in (stored.get("inflight") or {}).items() if c in self.covers
+            }
             # Covers added to the group since the last run still need the target.
             known = set(stored.get("covers") or self.covers)
             manual = self.override is not None and self.override.source is OverrideSource.MANUAL
@@ -308,9 +330,17 @@ class BlindController:
 
         for cover in self.covers:
             state = self.hass.states.get(cover)
-            if state is not None and state.state not in MOVING_STATES:
-                if (pos := cover_position(state)) is not None:
-                    self._settled[cover] = pos
+            if state is None:
+                continue
+            if state.state in MOVING_STATES:
+                # Nothing is sent before setup, so this movement is not ours,
+                # unless it is still completing a command sent before a reload.
+                self._unowned_moving.add(cover)
+                if (goal := inflight_before.get(cover)) is not None:
+                    # We had started this movement and it had not arrived yet.
+                    self._inflight[cover] = goal
+            elif (pos := cover_position(state)) is not None:
+                self._settled[cover] = pos
 
         tracked: set[str] = set()
         templates: list[Template] = []
@@ -318,8 +348,11 @@ class BlindController:
             if not (conds := sub.data.get(CONF_CONDITIONS)):
                 continue
             try:
+                # Validate a deep copy: the subentry data must stay raw and
+                # JSON-serialisable (no timedelta for `for:`, no Template
+                # objects), or HA can no longer save any config entry.
                 validated = await condition.async_validate_conditions_config(
-                    self.hass, cv.CONDITIONS_SCHEMA(list(conds))
+                    self.hass, cv.CONDITIONS_SCHEMA(copy.deepcopy(list(conds)))
                 )
                 self._checkers[sub_id] = await condition.async_conditions_from_config(
                     self.hass, validated, LOGGER, f"{self.entry.title}: {sub.title}"
@@ -359,14 +392,14 @@ class BlindController:
 
         if self.hass.is_running:
             self._started = True
-            self.evaluate("setup")
+            self.evaluate("setup", reconcile=True)
         else:
             self.evaluate("setup")
 
             @callback
             def _on_started(_: Event) -> None:
                 self._started = True
-                self.evaluate("home_assistant_started")
+                self.evaluate("home_assistant_started", reconcile=True)
 
             self._unsubs.append(
                 self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
@@ -400,8 +433,22 @@ class BlindController:
             if self._prev_active is not None
             else None,
             "pending": dict(self._pending),
+            "commanded": dict(self._commanded),
+            "inflight": self._inflight_goals(),
             "covers": list(self.covers),
         }
+
+    def _inflight_goals(self) -> dict[str, int]:
+        """Goal of each movement we started that has not settled yet.
+
+        Persisted so that, after a reload, arriving there is recognised as our
+        own command finishing (even through several reloads).
+        """
+        goals = dict(self._inflight)  # carried over, still moving
+        for cover in self._owned:
+            if (target := self._pending.get(cover)) is not None:
+                goals[cover] = self._commanded.get(cover, target)
+        return goals
 
     @callback
     def _save(self) -> None:
@@ -448,8 +495,14 @@ class BlindController:
         )
 
     @callback
-    def evaluate(self, trigger: str, *, apply: bool = True, force: bool = False) -> None:
-        """Re-evaluate, drive the covers and schedule the next evaluation."""
+    def evaluate(
+        self, trigger: str, *, apply: bool = True, force: bool = False, reconcile: bool = False
+    ) -> None:
+        """Re-evaluate, drive the covers and schedule the next evaluation.
+
+        With ``reconcile`` (on start), covers found away from the target are
+        driven even if the stored last command already equals the target.
+        """
         now = dt_util.now()
         inputs = self._inputs()
         decision = evaluate(self.config, inputs, now, self.sun, self.tz)
@@ -473,7 +526,7 @@ class BlindController:
         self.decision = decision
 
         if apply and self._started:
-            self._apply(decision, force=force)
+            self._apply(decision, force=force, reconcile=reconcile)
 
         baseline = (
             decision.position
@@ -535,7 +588,7 @@ class BlindController:
     # ----------------------------------------------------------------- apply
 
     @callback
-    def _apply(self, decision: Decision, *, force: bool) -> None:
+    def _apply(self, decision: Decision, *, force: bool, reconcile: bool = False) -> None:
         target = decision.position
         if target is None:  # disabled: stop driving the covers
             self._pending.clear()
@@ -548,13 +601,53 @@ class BlindController:
             # Someone took over: leave every cover where it is.
             self.last_commanded = target
             self._pending.clear()
+            self._commanded.clear()
             return
         if force or is_move(self.config, self.last_commanded, target):
             LOGGER.debug("%s: target %s%% (%s)", self.entry.title, target, decision.reason)
             self.last_commanded = target
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
+            # Covers we are moving still head to their goal until retargeted.
+            self._commanded = {c: g for c, g in self._commanded.items() if c in self._owned}
+        elif reconcile:
+            self._queue_misplaced(target, self.covers)
         self._drive_pending()
+
+    @callback
+    def _queue_misplaced(self, target: int, covers: list[str]) -> None:
+        """Queue settled covers that are not at the target.
+
+        ``last_commanded`` is restored from storage, so it can equal the target
+        while a cover sits elsewhere (moved while HA was down, or a command
+        lost on restart). Covers that are moving, or within ``min_delta`` of
+        the target (deliberately left alone), are not touched. Covers that are
+        moving or have no position yet are checked when they first settle.
+        """
+        for entity_id in covers:
+            self._unreconciled.discard(entity_id)
+            if entity_id in self._pending:
+                continue
+            state = self.hass.states.get(entity_id)
+            if state is not None and state.state in MOVING_STATES:
+                # Not ours (nothing pending): checked when it settles.
+                self._unreconciled.add(entity_id)
+                continue
+            if (current := cover_position(state)) is None:
+                self._unreconciled.add(entity_id)
+                continue
+            features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0))
+            positionable = bool(features & CoverEntityFeature.SET_POSITION)
+            goal = target if positionable else (100 if target >= 50 else 0)
+            if abs(current - goal) > DELIVERY_TOLERANCE and is_move(self.config, current, goal):
+                LOGGER.debug(
+                    "%s: %s is at %s%%, not %s%%; driving it",
+                    self.entry.title,
+                    entity_id,
+                    current,
+                    goal,
+                )
+                self._pending[entity_id] = target
 
     @callback
     def _drive_pending(self) -> None:
@@ -565,6 +658,10 @@ class BlindController:
         """
         now = dt_util.utcnow()
         for entity_id, target in list(self._pending.items()):
+            # A command can update a cover's state synchronously, re-entering
+            # this method via _cover_changed and changing _pending meanwhile.
+            if self._pending.get(entity_id) != target:
+                continue
             state = self.hass.states.get(entity_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 continue
@@ -574,7 +671,8 @@ class BlindController:
             current = cover_position(state)
             moving = state.state in MOVING_STATES
             if not moving and current is not None and abs(current - goal) <= DELIVERY_TOLERANCE:
-                del self._pending[entity_id]
+                self._pending.pop(entity_id, None)
+                self._commanded[entity_id] = goal
                 self._attempts.pop(entity_id, None)
                 self._owned.discard(entity_id)
                 continue
@@ -600,6 +698,8 @@ class BlindController:
                 continue
             self._attempts[entity_id] = (now, count + 1)
             self._last_sent[entity_id] = now
+            previous_goal = self._commanded.get(entity_id)
+            self._commanded[entity_id] = goal
             self._awaiting.add(entity_id)
             context = Context()
             self._our_contexts.append(context.id)
@@ -611,12 +711,17 @@ class BlindController:
                 data = {ATTR_ENTITY_ID: entity_id}
             LOGGER.debug("%s: %s %s -> %s", self.entry.title, service, entity_id, goal)
             self.hass.async_create_task(
-                self._async_call(service, data, context, now),
+                self._async_call(service, data, context, now, previous_goal),
                 f"{DOMAIN} move {entity_id}",
             )
 
     async def _async_call(
-        self, service: str, data: dict[str, Any], context: Context, sent: datetime
+        self,
+        service: str,
+        data: dict[str, Any],
+        context: Context,
+        sent: datetime,
+        previous_goal: int | None,
     ) -> None:
         entity_id = data[ATTR_ENTITY_ID]
         try:
@@ -629,8 +734,13 @@ class BlindController:
             else:
                 LOGGER.exception("Unexpected error moving %s", entity_id)
             # Drop the claim, unless a newer command has replaced it meanwhile.
+            # The cover keeps heading to the goal it had before this command.
             if self._last_sent.get(entity_id) == sent:
                 self._awaiting.discard(entity_id)
+                if previous_goal is None:
+                    self._commanded.pop(entity_id, None)
+                else:
+                    self._commanded[entity_id] = previous_goal
 
     def _is_our_context(self, ctx: Context) -> bool:
         """Whether a state change was caused (directly or not) by our command."""
@@ -643,9 +753,11 @@ class BlindController:
     def _is_ours(self, entity_id: str, new: State, position: int, previous: int | None) -> bool:
         if self._is_our_context(new.context):
             return True
-        target = self.last_commanded
-        if self.override is not None and self.override.source is OverrideSource.SERVICE:
-            target = self.override.position
+        target = self._commanded.get(entity_id)
+        if target is None:
+            target = self.last_commanded
+            if self.override is not None and self.override.source is OverrideSource.SERVICE:
+                target = self.override.position
         if target is None:
             return False
         if abs(position - target) <= self.tolerance:
@@ -678,6 +790,8 @@ class BlindController:
                 awaited and sent is not None and dt_util.utcnow() - sent <= OWNERSHIP_WINDOW
             ) or self._is_our_context(new.context):
                 self._owned.add(entity_id)
+            elif entity_id not in self._owned and entity_id not in self._settled:
+                self._unowned_moving.add(entity_id)
             return
         if new.state == STATE_UNAVAILABLE:
             return  # connection blip: keep ownership until the cover reports again
@@ -693,12 +807,19 @@ class BlindController:
         # final position while still opening/closing.
         baseline = self._settled.get(entity_id)
         self._settled[entity_id] = position
+        # A movement we did not start, on a cover without a baseline.
+        unowned_move = entity_id in self._unowned_moving
+        self._unowned_moving.discard(entity_id)
+        inflight = self._inflight.pop(entity_id, None)
+        if inflight is not None and abs(position - inflight) <= self.tolerance:
+            unowned_move = False  # finished a command sent before a reload
 
         if (
             old is not None
-            and old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-            and baseline is not None
-            and position != baseline
+            # Coming back online is not a manual change, unless the cover was
+            # moving (not by us) before it went unavailable/unknown.
+            and (unowned_move or old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN))
+            and ((baseline is not None and position != baseline) or unowned_move)
             and self.detect_manual
             and self.enabled
             and not self._is_ours(entity_id, new, position, cover_position(old))
@@ -716,12 +837,33 @@ class BlindController:
             ):
                 # A higher-priority override holds: put the covers back.
                 self.evaluate("manual change outranked by override", force=True)
+            self._unreconciled.discard(entity_id)
             return
+
+        # First position of a cover that had none when we started.
+        if entity_id in self._unreconciled and self._started:
+            self._reconcile_late(entity_id)
 
         # Settled, came back online, or moved by us: deliver anything pending
         # (e.g. a target that changed while the cover was moving).
         if self._pending and self._started:
             self._drive_pending()
+
+    @callback
+    def _reconcile_late(self, entity_id: str) -> None:
+        """Reconcile a cover that had no position when we started."""
+        d = self.decision
+        if d is None or d.position is None:
+            self._unreconciled.discard(entity_id)
+            return
+        if (
+            d.source is Source.OVERRIDE
+            and d.override is not None
+            and d.override.source is OverrideSource.MANUAL
+        ):
+            self._unreconciled.discard(entity_id)
+            return
+        self._queue_misplaced(d.position, [entity_id])
 
     # ------------------------------------------------------------- overrides
 

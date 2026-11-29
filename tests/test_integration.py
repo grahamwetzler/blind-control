@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import json
 
 from freezegun.api import FrozenDateTimeFactory
 import pytest
@@ -14,9 +15,11 @@ from pytest_homeassistant_custom_component.common import (
 
 from custom_components.blind_control.const import DEFAULTS, DOMAIN
 from homeassistant.config_entries import ConfigSubentryData
-from homeassistant.core import Context, HomeAssistant, ServiceCall
-from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
+from homeassistant.core import Context, CoreState, HomeAssistant, ServiceCall
+from homeassistant.data_entry_flow import FlowResultType, InvalidData
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.json import json_bytes
 from homeassistant.util import dt as dt_util
 
 COVER = "cover.living_room"
@@ -885,3 +888,633 @@ async def test_manual_move_replaces_manual_override_after_priority_change(
     assert controller.override.position == 60
     assert controller.override.priority == 0
     assert len(calls) == 1
+
+
+# ------------------------------------------------- stored data stays raw JSON
+
+
+def _assert_serializable(entry) -> None:
+    """The entry (as HA stores it) must serialise, or core.config_entries can't save."""
+    for sub in entry.subentries.values():
+        json.dumps(dict(sub.data))
+    json_bytes(entry.as_dict())
+
+
+LOW_LIGHT = "binary_sensor.low_brightness_south"
+
+
+@pytest.mark.parametrize("for_", [{"minutes": 10}, "00:10:00"])
+@pytest.mark.parametrize("kind", ["rule", "oversteer"])
+async def test_subentry_flow_with_for_keeps_data_serializable(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory, kind: str, for_
+) -> None:
+    """Regression: validating a `for:` condition must not store a timedelta."""
+    do_setup, calls = setup
+    # Sun control on (oversteers need it), but the window faces away from the sun.
+    entry = await do_setup(
+        options=_options(sun_mode="restrict", azimuth=0, azimuth_left=10, azimuth_right=10)
+    )
+    hass.states.async_set(LOW_LIGHT, "off")
+    conditions = [{"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": for_}]
+    if kind == "rule":
+        user_input = {
+            "name": "Dim",
+            "action": "position",
+            "position": 30,
+            "start": {"kind": "none", "offset": 0},
+            "end": {"kind": "none", "offset": 0},
+            "weekdays": [],
+            "conditions": conditions,
+            "order": 10,
+            "priority": 0,
+            "reset_override": False,
+        }
+    else:
+        user_input = {
+            "name": "Dim",
+            "conditions": conditions,
+            "position": 30,
+            "only_when_sun_in_window": False,
+            "order": 10,
+        }
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, kind), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(result["flow_id"], user_input)
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()  # reloads the entry (controller async_setup)
+
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+
+    # The condition still works: only after 10 minutes of low light.
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    hass.states.async_set(LOW_LIGHT, "on")
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    freezer.tick(timedelta(minutes=5, seconds=30))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == "default"
+    freezer.tick(timedelta(minutes=5, seconds=30))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.living_room_status").state == kind
+    assert calls[-1].data["position"] == 30
+
+    # Editing it keeps the data raw too.
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, kind), context={"source": "reconfigure", "subentry_id": sub.subentry_id}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {**user_input, "position": 25}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    await hass.async_block_till_done()
+    assert entry.subentries[sub.subentry_id].data["conditions"] == conditions
+    _assert_serializable(entry)
+
+
+async def test_setup_keeps_stored_conditions_serializable(hass: HomeAssistant, setup) -> None:
+    """Regression: loading a subentry must not rewrite its conditions in memory."""
+    do_setup, _ = setup
+    conditions = [
+        {"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": {"minutes": 10}},
+        {
+            "condition": "or",
+            "conditions": [
+                {"condition": "state", "entity_id": LOW_LIGHT, "state": "on", "for": "00:10:00"},
+                {"condition": "template", "value_template": "{{ false }}"},
+            ],
+        },
+    ]
+    entry = await do_setup(subentries=[rule("Dim", 30, conditions=conditions)])
+    assert entry.runtime_data._checkers  # conditions compiled
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    _assert_serializable(entry)
+
+
+# --------------------------------------------- restart reconciles positions
+
+
+async def test_restart_drives_cover_left_away_from_target(hass: HomeAssistant, setup) -> None:
+    """Regression: stored last_commanded == target must not hide a cover elsewhere."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    assert calls[-1].data["position"] == 0
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.last_commanded == 0
+    assert [c.data["position"] for c in calls] == [0]
+
+
+async def test_ha_start_drives_cover_left_away_from_target(
+    hass: HomeAssistant, setup, hass_storage
+) -> None:
+    """Same as above, but reconciled when Home Assistant finishes starting."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    calls.clear()
+    hass.set_state(CoreState.not_running)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [0]
+
+
+async def test_restart_leaves_cover_under_manual_override(hass: HomeAssistant, setup) -> None:
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    hass.states.async_set(
+        COVER, "open", {"current_position": 70, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    calls.clear()
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+
+
+async def test_restart_respects_min_delta(hass: HomeAssistant, setup) -> None:
+    """A cover within min_delta of the target was deliberately left alone."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Mostly", 40)], options=_options(min_delta=5))
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 43, "supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+
+
+async def test_subentry_flow_with_template_keeps_data_serializable(
+    hass: HomeAssistant, setup
+) -> None:
+    """Regression: a template condition must not be stored as a Template object."""
+    do_setup, _ = setup
+    entry = await do_setup()
+    conditions = [{"condition": "template", "value_template": "{{ is_state('sun.sun', 'x') }}"}]
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "oversteer"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {
+            "name": "Tpl",
+            "conditions": conditions,
+            "position": 30,
+            "only_when_sun_in_window": False,
+            "order": 10,
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    assert sub.data["conditions"] == conditions
+    _assert_serializable(entry)
+
+
+async def test_subentry_flow_rejects_invalid_conditions(hass: HomeAssistant, setup) -> None:
+    do_setup, _ = setup
+    entry = await do_setup()
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "oversteer"), context={"source": "user"}
+    )
+    with pytest.raises(InvalidData):
+        await hass.config_entries.subentries.async_configure(
+            result["flow_id"],
+            {
+                "name": "Bad",
+                "conditions": [{"condition": "state", "entity_id": LOW_LIGHT, "for": "nope"}],
+                "position": 30,
+                "only_when_sun_in_window": False,
+                "order": 10,
+            },
+        )
+
+
+@pytest.mark.parametrize("initial", ["unavailable", None])
+async def test_restart_drives_cover_that_reports_later(
+    hass: HomeAssistant, setup, initial: str | None
+) -> None:
+    """A cover without a position at start is reconciled once it reports one."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    if initial is None:
+        hass.states.async_remove(COVER)
+    else:
+        hass.states.async_set(COVER, initial, {"supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [0]
+    assert entry.runtime_data.override is None
+
+
+async def test_late_cover_under_manual_override_is_left_alone(hass: HomeAssistant, setup) -> None:
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    hass.states.async_set(
+        COVER, "open", {"current_position": 70, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "unavailable", {"supported_features": FEATURES})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 70, "supported_features": FEATURES})
+    await hass.async_block_till_done()
+    assert not calls
+
+
+async def test_reconciled_command_is_tracked_as_last_commanded(hass: HomeAssistant, setup) -> None:
+    """Regression: a reconcile within min_delta of the old command must not look manual."""
+    do_setup, _ = setup
+    entry = await do_setup(
+        subentries=[rule("Mostly", 45)], options=_options(min_delta=10, tolerance=3)
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": FEATURES})
+
+    # A cover whose updates carry fresh contexts and report the final position
+    # while still moving.
+    hass.services.async_remove("cover", "set_cover_position")
+    sent: list[ServiceCall] = []
+
+    async def set_position(call: ServiceCall) -> None:
+        sent.append(call)
+        pos = call.data["position"]
+        attrs = {"current_position": pos, "supported_features": FEATURES}
+        hass.states.async_set(COVER, "closing", attrs, context=Context())
+        hass.states.async_set(COVER, "open", attrs, context=Context())
+
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in sent] == [45]
+    assert entry.runtime_data.override is None
+
+
+async def test_reconcile_keeps_group_baseline(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: reconciling one cover must not hide a later target from the others."""
+    do_setup, _ = setup
+    other = "cover.kitchen"
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(other, "open", {**attrs, "current_position": 100})
+    sent: list[ServiceCall] = []
+
+    async def set_position(call: ServiceCall) -> None:
+        sent.append(call)
+        pos = call.data["position"]
+        hass.states.async_set(
+            call.data["entity_id"],
+            "open" if pos else "closed",
+            {**attrs, "current_position": pos},
+            context=call.context,
+        )
+
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    entry = await do_setup(
+        subentries=[
+            rule("Early", 45, end={"kind": "time", "time": "13:00:00"}),
+            rule("Late", 40, start={"kind": "time", "time": "13:00:00"}),
+        ],
+        options=_options(covers=[COVER, other], min_delta=10),
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100})
+    hass.states.async_set(other, "open", {**attrs, "current_position": 50})
+    sent.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [(c.data["entity_id"], c.data["position"]) for c in sent] == [(COVER, 45)]
+    assert entry.runtime_data.override is None
+
+    sent.clear()
+    freezer.move_to("2026-06-17 13:00:05-05:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert sorted((c.data["entity_id"], c.data["position"]) for c in sent) == [
+        (other, 40),
+        (COVER, 40),
+    ]
+
+
+async def _reconcile_one_cover(hass: HomeAssistant, do_setup, sent, features=FEATURES, **opts):
+    """Restored command 50, target 45, cover at 100: reconcile sends 45 (or close)."""
+    entry = await do_setup(
+        subentries=[rule("Mostly", 45)], options=_options(min_delta=10, tolerance=3, **opts)
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": features})
+    sent.clear()
+    return entry
+
+
+async def test_reconciled_cover_moved_back_to_group_baseline_is_manual(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Once reconciled to 45, a wall-switch move to the old baseline 50 is manual."""
+    do_setup, calls = setup
+    entry = await _reconcile_one_cover(hass, do_setup, calls)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    freezer.tick(timedelta(minutes=5))
+    hass.states.async_set(
+        COVER, "open", {"current_position": 50, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 50
+
+
+async def test_reconciled_target_survives_reload(hass: HomeAssistant, setup) -> None:
+    """A reconcile command still travelling across a reload is recognised on arrival."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await _reconcile_one_cover(hass, do_setup, calls)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    # Reloaded before the cover moved: the restored pending command is re-sent.
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45, 45]
+    # It reports its final position while still moving, with fresh contexts.
+    attrs = {"current_position": 45, "supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", attrs, context=Context())
+    hass.states.async_set(COVER, "open", attrs, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+
+
+async def test_reconciled_open_close_cover_arrival_is_not_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A cover without set_position is closed (goal 0) for a 45% target."""
+    do_setup, _ = setup
+    features = 3  # open | close
+    closes: list[ServiceCall] = []
+
+    async def close_cover(call: ServiceCall) -> None:
+        closes.append(call)
+        hass.states.async_set(COVER, "closing", {"supported_features": features}, context=Context())
+        hass.states.async_set(COVER, "closed", {"supported_features": features}, context=Context())
+
+    hass.services.async_register("cover", "close_cover", close_cover)
+    entry = await _reconcile_one_cover(hass, do_setup, [], features=features)
+    hass.states.async_set(COVER, "open", {"supported_features": features})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(closes) == 1
+    assert hass.states.get(COVER).state == "closed"
+    assert entry.runtime_data.override is None
+
+
+@pytest.mark.parametrize(("detect", "final"), [(True, 100), (False, 100), (True, 0)])
+async def test_cover_moving_at_start_is_checked_when_it_settles(
+    hass: HomeAssistant, setup, detect: bool, final: int
+) -> None:
+    """A cover moving at start is a manual move (if detected) or reconciled on settle."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)], options=_options(detect_manual=detect))
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(
+        COVER,
+        "open" if final else "closed",
+        {**attrs, "current_position": final},
+        context=Context(),
+    )
+    await hass.async_block_till_done()
+    controller = entry.runtime_data
+    if final == 0:  # settled at the target
+        assert not calls
+        assert controller.override is None
+    elif detect:
+        assert not calls
+        assert controller.override is not None
+        assert controller.override.position == final
+    else:
+        assert [c.data["position"] for c in calls] == [0]
+        assert controller.override is None
+
+
+@pytest.mark.parametrize("before", ["first_setup", "unavailable"])
+async def test_unowned_move_without_baseline_is_manual(
+    hass: HomeAssistant, setup, before: str
+) -> None:
+    """A movement we did not start, on a cover with no settled baseline, is manual."""
+    do_setup, calls = setup
+    attrs = {"supported_features": FEATURES}
+    if before == "first_setup":
+        hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+        entry = await do_setup(subentries=[rule("Closed", 0)])
+    else:
+        hass.states.async_set(COVER, "unavailable", attrs)
+        entry = await do_setup(subentries=[rule("Closed", 0)])
+        hass.states.async_set(
+            COVER, "opening", {**attrs, "current_position": 40}, context=Context()
+        )
+        await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100}, context=Context())
+    await hass.async_block_till_done()
+    assert not calls
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 100
+
+
+async def test_inflight_command_across_reload_is_not_manual(hass: HomeAssistant, setup) -> None:
+    """A cover reaching a goal sent before a reload is ours; the new target follows."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    await hass.async_block_till_done()  # reloads while the cover is still moving
+    assert [c.data["position"] for c in calls] == [45]
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+    assert [c.data["position"] for c in calls] == [45, 30]
+
+
+async def test_manual_move_toward_completed_goal_across_reload_is_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A goal already delivered before unloading is not an in-flight command."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]  # delivered
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})  # by hand
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 45
+    assert not calls
+
+
+@pytest.mark.parametrize("blip", ["unavailable", "unknown"])
+async def test_unowned_move_through_blip_is_manual(hass: HomeAssistant, setup, blip: str) -> None:
+    """A move under way at start stays unowned through an unavailable/unknown blip."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, blip, attrs)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 100
+    assert not calls
+
+
+async def test_manual_move_toward_failed_goal_across_reload_is_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A pending goal whose call failed is not an in-flight command after a reload."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+
+    async def fail(call: ServiceCall) -> None:
+        calls.append(call)
+        raise HomeAssistantError("device offline")
+
+    hass.services.async_register("cover", "set_cover_position", fail)
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()  # moved by hand toward 45
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 45
+    assert not calls
+
+
+async def test_inflight_command_across_two_reloads_is_not_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """The in-flight goal is carried through several reloads until the cover settles."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()
+    for position in (30, 20):  # reload twice while the cover is still moving
+        (sub,) = entry.subentries.values()
+        hass.config_entries.async_update_subentry(
+            entry, sub, data={**sub.data, "position": position}
+        )
+        await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+    assert [c.data["position"] for c in calls] == [45, 20]
+
+
+async def test_failed_retarget_keeps_previous_goal(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A failed retarget mid-travel must not replace the goal the cover is moving to."""
+    do_setup, calls = setup
+    attrs = {"supported_features": FEATURES}
+
+    async def set_position(call: ServiceCall) -> None:
+        calls.append(call)
+        if call.data["position"] != 45:
+            raise HomeAssistantError("device busy")
+        hass.states.async_set(
+            COVER, "closing", {**attrs, "current_position": 80}, context=call.context
+        )
+
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    entry = await do_setup(
+        subentries=[
+            rule("Early", 45, end={"kind": "time", "time": "12:00:30"}),
+            rule("Late", 30, start={"kind": "time", "time": "12:00:30"}),
+        ]
+    )
+    assert entry.runtime_data._owned == {COVER}
+    freezer.move_to("2026-06-17 12:00:35-05:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45, 30]  # retarget failed
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
