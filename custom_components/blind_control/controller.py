@@ -299,6 +299,7 @@ class BlindController:
 
     async def async_setup(self) -> None:
         """Load state, compile conditions and start listening."""
+        owned_before: set[str] = set()  # covers whose movement we had started
         if stored := await self._store.async_load():
             self.enabled = stored.get("enabled", True)
             self.sun_enabled = stored.get("sun_enabled", True)
@@ -316,6 +317,7 @@ class BlindController:
             self._commanded = {
                 c: int(t) for c, t in (stored.get("commanded") or {}).items() if c in self.covers
             }
+            owned_before = set(stored.get("owned") or ())
             # Covers added to the group since the last run still need the target.
             known = set(stored.get("covers") or self.covers)
             manual = self.override is not None and self.override.source is OverrideSource.MANUAL
@@ -332,8 +334,9 @@ class BlindController:
                 # Nothing is sent before setup, so this movement is not ours,
                 # unless it is still completing a command sent before a reload.
                 self._unowned_moving.add(cover)
-                if (pending := self._pending.get(cover)) is not None:
-                    # Restored as undelivered: the command was still under way.
+                pending = self._pending.get(cover)
+                if pending is not None and cover in owned_before:
+                    # We had started this movement and it had not arrived yet.
                     self._inflight[cover] = self._commanded.get(cover, pending)
             elif (pos := cover_position(state)) is not None:
                 self._settled[cover] = pos
@@ -430,6 +433,7 @@ class BlindController:
             else None,
             "pending": dict(self._pending),
             "commanded": dict(self._commanded),
+            "owned": sorted(self._owned),
             "covers": list(self.covers),
         }
 

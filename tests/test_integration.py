@@ -1428,3 +1428,34 @@ async def test_unowned_move_through_blip_is_manual(hass: HomeAssistant, setup, b
     assert entry.runtime_data.override is not None
     assert entry.runtime_data.override.position == 100
     assert not calls
+
+
+async def test_manual_move_toward_failed_goal_across_reload_is_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A pending goal whose call failed is not an in-flight command after a reload."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+
+    async def fail(call: ServiceCall) -> None:
+        calls.append(call)
+        raise HomeAssistantError("device offline")
+
+    hass.services.async_register("cover", "set_cover_position", fail)
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()  # moved by hand toward 45
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 45
+    assert not calls
