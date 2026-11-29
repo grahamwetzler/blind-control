@@ -332,9 +332,9 @@ class BlindController:
                 # Nothing is sent before setup, so this movement is not ours,
                 # unless it is still completing a command sent before a reload.
                 self._unowned_moving.add(cover)
-                goal = self._commanded.get(cover, self.last_commanded)
-                if goal is not None:
-                    self._inflight[cover] = goal
+                if (pending := self._pending.get(cover)) is not None:
+                    # Restored as undelivered: the command was still under way.
+                    self._inflight[cover] = self._commanded.get(cover, pending)
             elif (pos := cover_position(state)) is not None:
                 self._settled[cover] = pos
 
@@ -787,7 +787,9 @@ class BlindController:
 
         if (
             old is not None
-            and old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+            # Coming back online is not a manual change, unless the cover was
+            # moving (not by us) before it went unavailable/unknown.
+            and (unowned_move or old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN))
             and ((baseline is not None and position != baseline) or unowned_move)
             and self.detect_manual
             and self.enabled

@@ -1384,3 +1384,47 @@ async def test_inflight_command_across_reload_is_not_manual(hass: HomeAssistant,
     await hass.async_block_till_done()
     assert entry.runtime_data.override is None
     assert [c.data["position"] for c in calls] == [45, 30]
+
+
+async def test_manual_move_toward_completed_goal_across_reload_is_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A goal already delivered before unloading is not an in-flight command."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]  # delivered
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})  # by hand
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 45
+    assert not calls
+
+
+@pytest.mark.parametrize("blip", ["unavailable", "unknown"])
+async def test_unowned_move_through_blip_is_manual(hass: HomeAssistant, setup, blip: str) -> None:
+    """A move under way at start stays unowned through an unavailable/unknown blip."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)])
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, blip, attrs)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 100
+    assert not calls
