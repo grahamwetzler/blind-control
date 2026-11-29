@@ -1459,3 +1459,27 @@ async def test_manual_move_toward_failed_goal_across_reload_is_manual(
     assert entry.runtime_data.override is not None
     assert entry.runtime_data.override.position == 45
     assert not calls
+
+
+async def test_inflight_command_across_two_reloads_is_not_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """The in-flight goal is carried through several reloads until the cover settles."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()
+    for position in (30, 20):  # reload twice while the cover is still moving
+        (sub,) = entry.subentries.values()
+        hass.config_entries.async_update_subentry(
+            entry, sub, data={**sub.data, "position": position}
+        )
+        await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+    assert [c.data["position"] for c in calls] == [45, 20]
