@@ -1364,3 +1364,23 @@ async def test_unowned_move_without_baseline_is_manual(
     assert not calls
     assert entry.runtime_data.override is not None
     assert entry.runtime_data.override.position == 100
+
+
+async def test_inflight_command_across_reload_is_not_manual(hass: HomeAssistant, setup) -> None:
+    """A cover reaching a goal sent before a reload is ours; the new target follows."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await do_setup(subentries=[rule("Mostly", 45)])
+    assert [c.data["position"] for c in calls] == [45]
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", {**attrs, "current_position": 80}, context=Context())
+    await hass.async_block_till_done()
+    (sub,) = entry.subentries.values()
+    hass.config_entries.async_update_subentry(entry, sub, data={**sub.data, "position": 30})
+    await hass.async_block_till_done()  # reloads while the cover is still moving
+    assert [c.data["position"] for c in calls] == [45]
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+    assert [c.data["position"] for c in calls] == [45, 30]

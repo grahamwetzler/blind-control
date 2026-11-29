@@ -266,6 +266,9 @@ class BlindController:
         # Covers moving, not by us, with no settled baseline to compare with
         # (e.g. moving at start): checked for a manual move when they settle.
         self._unowned_moving: set[str] = set()
+        # Goal a cover moving at start was last sent before the restart: arriving
+        # there completes our own command, not a manual move.
+        self._inflight: dict[str, int] = {}
         # Goal each cover was last sent (0/100 for open/close-only covers), for
         # manual detection. Reset when the whole group is commanded; until then
         # it may differ from last_commanded, which stays the group baseline
@@ -326,8 +329,12 @@ class BlindController:
             if state is None:
                 continue
             if state.state in MOVING_STATES:
-                # Nothing is sent before setup, so this movement is not ours.
+                # Nothing is sent before setup, so this movement is not ours,
+                # unless it is still completing a command sent before a reload.
                 self._unowned_moving.add(cover)
+                goal = self._commanded.get(cover, self.last_commanded)
+                if goal is not None:
+                    self._inflight[cover] = goal
             elif (pos := cover_position(state)) is not None:
                 self._settled[cover] = pos
 
@@ -774,6 +781,9 @@ class BlindController:
         # A movement we did not start, on a cover without a baseline.
         unowned_move = entity_id in self._unowned_moving
         self._unowned_moving.discard(entity_id)
+        inflight = self._inflight.pop(entity_id, None)
+        if inflight is not None and abs(position - inflight) <= self.tolerance:
+            unowned_move = False  # finished a command sent before a reload
 
         if (
             old is not None
