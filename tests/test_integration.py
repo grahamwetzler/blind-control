@@ -1178,6 +1178,54 @@ async def test_reconciled_command_is_tracked_as_last_commanded(hass: HomeAssista
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert [c.data["position"] for c in sent] == [45]
-    controller = entry.runtime_data
-    assert controller.last_commanded == 45
-    assert controller.override is None
+    assert entry.runtime_data.override is None
+
+
+async def test_reconcile_keeps_group_baseline(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: reconciling one cover must not hide a later target from the others."""
+    do_setup, _ = setup
+    other = "cover.kitchen"
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(other, "open", {**attrs, "current_position": 100})
+    sent: list[ServiceCall] = []
+
+    async def set_position(call: ServiceCall) -> None:
+        sent.append(call)
+        pos = call.data["position"]
+        hass.states.async_set(
+            call.data["entity_id"],
+            "open" if pos else "closed",
+            {**attrs, "current_position": pos},
+            context=call.context,
+        )
+
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    entry = await do_setup(
+        subentries=[
+            rule("Early", 45, end={"kind": "time", "time": "13:00:00"}),
+            rule("Late", 40, start={"kind": "time", "time": "13:00:00"}),
+        ],
+        options=_options(covers=[COVER, other], min_delta=10),
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100})
+    hass.states.async_set(other, "open", {**attrs, "current_position": 50})
+    sent.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [(c.data["entity_id"], c.data["position"]) for c in sent] == [(COVER, 45)]
+    assert entry.runtime_data.override is None
+
+    sent.clear()
+    freezer.move_to("2026-06-17 13:00:05-05:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert sorted((c.data["entity_id"], c.data["position"]) for c in sent) == [
+        (other, 40),
+        (COVER, 40),
+    ]

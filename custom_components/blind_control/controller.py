@@ -262,6 +262,9 @@ class BlindController:
         self._awaiting: set[str] = set()
         # Covers without a position at start, reconciled when they report one.
         self._unreconciled: set[str] = set()
+        # Target sent to a single cover by reconciliation. last_commanded stays
+        # the group baseline, so the other covers still follow target changes.
+        self._reconciled: dict[str, int] = {}
 
         # Derived state
         self.decision: Decision | None = None
@@ -566,6 +569,7 @@ class BlindController:
             self.last_commanded = target
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
+            self._reconciled.clear()
         elif reconcile:
             self._queue_misplaced(target, self.covers)
         self._drive_pending()
@@ -603,7 +607,7 @@ class BlindController:
                 )
                 self._pending[entity_id] = target
                 # Track what we send, so manual detection recognises its arrival.
-                self.last_commanded = target
+                self._reconciled[entity_id] = target
 
     @callback
     def _drive_pending(self) -> None:
@@ -614,6 +618,10 @@ class BlindController:
         """
         now = dt_util.utcnow()
         for entity_id, target in list(self._pending.items()):
+            # A command can update a cover's state synchronously, re-entering
+            # this method via _cover_changed and changing _pending meanwhile.
+            if self._pending.get(entity_id) != target:
+                continue
             state = self.hass.states.get(entity_id)
             if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
                 continue
@@ -623,7 +631,7 @@ class BlindController:
             current = cover_position(state)
             moving = state.state in MOVING_STATES
             if not moving and current is not None and abs(current - goal) <= DELIVERY_TOLERANCE:
-                del self._pending[entity_id]
+                self._pending.pop(entity_id, None)
                 self._attempts.pop(entity_id, None)
                 self._owned.discard(entity_id)
                 continue
@@ -695,9 +703,8 @@ class BlindController:
         target = self.last_commanded
         if self.override is not None and self.override.source is OverrideSource.SERVICE:
             target = self.override.position
-        if target is None:
-            return False
-        if abs(position - target) <= self.tolerance:
+        targets = {t for t in (target, self._reconciled.get(entity_id)) if t is not None}
+        if any(abs(position - t) <= self.tolerance for t in targets):
             return True
         # Intermediate positions reported while travelling toward the target.
         # A move that stops short and settles away from the target is treated
@@ -708,7 +715,7 @@ class BlindController:
             sent is not None
             and dt_util.utcnow() - sent < timedelta(seconds=COMMAND_GRACE)
             and previous is not None
-            and abs(position - target) < abs(previous - target)
+            and any(abs(position - t) < abs(previous - t) for t in targets)
         )
 
     @callback
