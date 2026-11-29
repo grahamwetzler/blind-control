@@ -608,7 +608,8 @@ class BlindController:
             self.last_commanded = target
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
-            self._commanded.clear()
+            # Covers we are moving still head to their goal until retargeted.
+            self._commanded = {c: g for c, g in self._commanded.items() if c in self._owned}
         elif reconcile:
             self._queue_misplaced(target, self.covers)
         self._drive_pending()
@@ -697,6 +698,7 @@ class BlindController:
                 continue
             self._attempts[entity_id] = (now, count + 1)
             self._last_sent[entity_id] = now
+            previous_goal = self._commanded.get(entity_id)
             self._commanded[entity_id] = goal
             self._awaiting.add(entity_id)
             context = Context()
@@ -709,12 +711,17 @@ class BlindController:
                 data = {ATTR_ENTITY_ID: entity_id}
             LOGGER.debug("%s: %s %s -> %s", self.entry.title, service, entity_id, goal)
             self.hass.async_create_task(
-                self._async_call(service, data, context, now),
+                self._async_call(service, data, context, now, previous_goal),
                 f"{DOMAIN} move {entity_id}",
             )
 
     async def _async_call(
-        self, service: str, data: dict[str, Any], context: Context, sent: datetime
+        self,
+        service: str,
+        data: dict[str, Any],
+        context: Context,
+        sent: datetime,
+        previous_goal: int | None,
     ) -> None:
         entity_id = data[ATTR_ENTITY_ID]
         try:
@@ -727,8 +734,13 @@ class BlindController:
             else:
                 LOGGER.exception("Unexpected error moving %s", entity_id)
             # Drop the claim, unless a newer command has replaced it meanwhile.
+            # The cover keeps heading to the goal it had before this command.
             if self._last_sent.get(entity_id) == sent:
                 self._awaiting.discard(entity_id)
+                if previous_goal is None:
+                    self._commanded.pop(entity_id, None)
+                else:
+                    self._commanded[entity_id] = previous_goal
 
     def _is_our_context(self, ctx: Context) -> bool:
         """Whether a state change was caused (directly or not) by our command."""

@@ -1483,3 +1483,38 @@ async def test_inflight_command_across_two_reloads_is_not_manual(
     await hass.async_block_till_done()
     assert entry.runtime_data.override is None
     assert [c.data["position"] for c in calls] == [45, 20]
+
+
+async def test_failed_retarget_keeps_previous_goal(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A failed retarget mid-travel must not replace the goal the cover is moving to."""
+    do_setup, calls = setup
+    attrs = {"supported_features": FEATURES}
+
+    async def set_position(call: ServiceCall) -> None:
+        calls.append(call)
+        if call.data["position"] != 45:
+            raise HomeAssistantError("device busy")
+        hass.states.async_set(
+            COVER, "closing", {**attrs, "current_position": 80}, context=call.context
+        )
+
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", set_position)
+    entry = await do_setup(
+        subentries=[
+            rule("Early", 45, end={"kind": "time", "time": "12:00:30"}),
+            rule("Late", 30, start={"kind": "time", "time": "12:00:30"}),
+        ]
+    )
+    assert entry.runtime_data._owned == {COVER}
+    freezer.move_to("2026-06-17 12:00:35-05:00")
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45, 30]  # retarget failed
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
