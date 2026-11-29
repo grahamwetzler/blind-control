@@ -1304,3 +1304,38 @@ async def test_reconciled_open_close_cover_arrival_is_not_manual(
     assert len(closes) == 1
     assert hass.states.get(COVER).state == "closed"
     assert entry.runtime_data.override is None
+
+
+@pytest.mark.parametrize(("detect", "final"), [(True, 100), (False, 100), (True, 0)])
+async def test_cover_moving_at_start_is_checked_when_it_settles(
+    hass: HomeAssistant, setup, detect: bool, final: int
+) -> None:
+    """A cover moving at start is a manual move (if detected) or reconciled on settle."""
+    do_setup, calls = setup
+    entry = await do_setup(subentries=[rule("Closed", 0)], options=_options(detect_manual=detect))
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    attrs = {"supported_features": FEATURES}
+    hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+    calls.clear()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(
+        COVER,
+        "open" if final else "closed",
+        {**attrs, "current_position": final},
+        context=Context(),
+    )
+    await hass.async_block_till_done()
+    controller = entry.runtime_data
+    if final == 0:  # settled at the target
+        assert not calls
+        assert controller.override is None
+    elif detect:
+        assert not calls
+        assert controller.override is not None
+        assert controller.override.position == final
+    else:
+        assert [c.data["position"] for c in calls] == [0]
+        assert controller.override is None

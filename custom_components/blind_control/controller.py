@@ -260,8 +260,10 @@ class BlindController:
         self._owned: set[str] = set()
         # Covers commanded (at _last_sent) whose movement is not observed yet.
         self._awaiting: set[str] = set()
-        # Covers without a position at start, reconciled when they report one.
+        # Covers without a settled position at start, reconciled when they
+        # report one; those that were moving are first checked for a manual move.
         self._unreconciled: set[str] = set()
+        self._moving_at_start: set[str] = set()
         # Goal each cover was last sent (0/100 for open/close-only covers), for
         # manual detection. Reset when the whole group is commanded; until then
         # it may differ from last_commanded, which stays the group baseline
@@ -588,15 +590,19 @@ class BlindController:
         ``last_commanded`` is restored from storage, so it can equal the target
         while a cover sits elsewhere (moved while HA was down, or a command
         lost on restart). Covers that are moving, or within ``min_delta`` of
-        the target (deliberately left alone), are not touched. Covers without
-        a position yet are reconciled when they first report one.
+        the target (deliberately left alone), are not touched. Covers that are
+        moving or have no position yet are checked when they first settle.
         """
         for entity_id in covers:
             self._unreconciled.discard(entity_id)
+            self._moving_at_start.discard(entity_id)
             if entity_id in self._pending:
                 continue
             state = self.hass.states.get(entity_id)
             if state is not None and state.state in MOVING_STATES:
+                # Not ours (nothing pending): someone may be moving it.
+                self._unreconciled.add(entity_id)
+                self._moving_at_start.add(entity_id)
                 continue
             if (current := cover_position(state)) is None:
                 self._unreconciled.add(entity_id)
@@ -759,12 +765,14 @@ class BlindController:
         # final position while still opening/closing.
         baseline = self._settled.get(entity_id)
         self._settled[entity_id] = position
+        # A movement already under way at start has no baseline, but is not ours.
+        moved_at_start = entity_id in self._moving_at_start
+        self._moving_at_start.discard(entity_id)
 
         if (
             old is not None
             and old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-            and baseline is not None
-            and position != baseline
+            and ((baseline is not None and position != baseline) or moved_at_start)
             and self.detect_manual
             and self.enabled
             and not self._is_ours(entity_id, new, position, cover_position(old))
@@ -782,6 +790,7 @@ class BlindController:
             ):
                 # A higher-priority override holds: put the covers back.
                 self.evaluate("manual change outranked by override", force=True)
+            self._unreconciled.discard(entity_id)
             return
 
         # First position of a cover that had none when we started.
