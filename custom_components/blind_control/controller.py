@@ -261,9 +261,11 @@ class BlindController:
         # Covers commanded (at _last_sent) whose movement is not observed yet.
         self._awaiting: set[str] = set()
         # Covers without a settled position at start, reconciled when they
-        # report one; those that were moving are first checked for a manual move.
+        # report one.
         self._unreconciled: set[str] = set()
-        self._moving_at_start: set[str] = set()
+        # Covers moving, not by us, with no settled baseline to compare with
+        # (e.g. moving at start): checked for a manual move when they settle.
+        self._unowned_moving: set[str] = set()
         # Goal each cover was last sent (0/100 for open/close-only covers), for
         # manual detection. Reset when the whole group is commanded; until then
         # it may differ from last_commanded, which stays the group baseline
@@ -321,9 +323,13 @@ class BlindController:
 
         for cover in self.covers:
             state = self.hass.states.get(cover)
-            if state is not None and state.state not in MOVING_STATES:
-                if (pos := cover_position(state)) is not None:
-                    self._settled[cover] = pos
+            if state is None:
+                continue
+            if state.state in MOVING_STATES:
+                # Nothing is sent before setup, so this movement is not ours.
+                self._unowned_moving.add(cover)
+            elif (pos := cover_position(state)) is not None:
+                self._settled[cover] = pos
 
         tracked: set[str] = set()
         templates: list[Template] = []
@@ -595,14 +601,12 @@ class BlindController:
         """
         for entity_id in covers:
             self._unreconciled.discard(entity_id)
-            self._moving_at_start.discard(entity_id)
             if entity_id in self._pending:
                 continue
             state = self.hass.states.get(entity_id)
             if state is not None and state.state in MOVING_STATES:
-                # Not ours (nothing pending): someone may be moving it.
+                # Not ours (nothing pending): checked when it settles.
                 self._unreconciled.add(entity_id)
-                self._moving_at_start.add(entity_id)
                 continue
             if (current := cover_position(state)) is None:
                 self._unreconciled.add(entity_id)
@@ -750,6 +754,8 @@ class BlindController:
                 awaited and sent is not None and dt_util.utcnow() - sent <= OWNERSHIP_WINDOW
             ) or self._is_our_context(new.context):
                 self._owned.add(entity_id)
+            elif entity_id not in self._owned and entity_id not in self._settled:
+                self._unowned_moving.add(entity_id)
             return
         if new.state == STATE_UNAVAILABLE:
             return  # connection blip: keep ownership until the cover reports again
@@ -765,14 +771,14 @@ class BlindController:
         # final position while still opening/closing.
         baseline = self._settled.get(entity_id)
         self._settled[entity_id] = position
-        # A movement already under way at start has no baseline, but is not ours.
-        moved_at_start = entity_id in self._moving_at_start
-        self._moving_at_start.discard(entity_id)
+        # A movement we did not start, on a cover without a baseline.
+        unowned_move = entity_id in self._unowned_moving
+        self._unowned_moving.discard(entity_id)
 
         if (
             old is not None
             and old.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
-            and ((baseline is not None and position != baseline) or moved_at_start)
+            and ((baseline is not None and position != baseline) or unowned_move)
             and self.detect_manual
             and self.enabled
             and not self._is_ours(entity_id, new, position, cover_position(old))

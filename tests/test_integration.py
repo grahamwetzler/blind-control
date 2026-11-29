@@ -1339,3 +1339,28 @@ async def test_cover_moving_at_start_is_checked_when_it_settles(
     else:
         assert [c.data["position"] for c in calls] == [0]
         assert controller.override is None
+
+
+@pytest.mark.parametrize("before", ["first_setup", "unavailable"])
+async def test_unowned_move_without_baseline_is_manual(
+    hass: HomeAssistant, setup, before: str
+) -> None:
+    """A movement we did not start, on a cover with no settled baseline, is manual."""
+    do_setup, calls = setup
+    attrs = {"supported_features": FEATURES}
+    if before == "first_setup":
+        hass.states.async_set(COVER, "opening", {**attrs, "current_position": 40})
+        entry = await do_setup(subentries=[rule("Closed", 0)])
+    else:
+        hass.states.async_set(COVER, "unavailable", attrs)
+        entry = await do_setup(subentries=[rule("Closed", 0)])
+        hass.states.async_set(
+            COVER, "opening", {**attrs, "current_position": 40}, context=Context()
+        )
+        await hass.async_block_till_done()
+    assert not calls
+    hass.states.async_set(COVER, "open", {**attrs, "current_position": 100}, context=Context())
+    await hass.async_block_till_done()
+    assert not calls
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 100
