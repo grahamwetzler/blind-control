@@ -262,9 +262,11 @@ class BlindController:
         self._awaiting: set[str] = set()
         # Covers without a position at start, reconciled when they report one.
         self._unreconciled: set[str] = set()
-        # Target sent to a single cover by reconciliation. last_commanded stays
-        # the group baseline, so the other covers still follow target changes.
-        self._reconciled: dict[str, int] = {}
+        # Goal each cover was last sent (0/100 for open/close-only covers), for
+        # manual detection. Reset when the whole group is commanded; until then
+        # it may differ from last_commanded, which stays the group baseline
+        # (e.g. one cover reconciled on start, the others left within min_delta).
+        self._commanded: dict[str, int] = {}
 
         # Derived state
         self.decision: Decision | None = None
@@ -303,6 +305,9 @@ class BlindController:
                     LOGGER.warning("Discarding invalid stored override: %s", ov)
             self._pending = {
                 c: int(t) for c, t in (stored.get("pending") or {}).items() if c in self.covers
+            }
+            self._commanded = {
+                c: int(t) for c, t in (stored.get("commanded") or {}).items() if c in self.covers
             }
             # Covers added to the group since the last run still need the target.
             known = set(stored.get("covers") or self.covers)
@@ -409,6 +414,7 @@ class BlindController:
             if self._prev_active is not None
             else None,
             "pending": dict(self._pending),
+            "commanded": dict(self._commanded),
             "covers": list(self.covers),
         }
 
@@ -563,13 +569,14 @@ class BlindController:
             # Someone took over: leave every cover where it is.
             self.last_commanded = target
             self._pending.clear()
+            self._commanded.clear()
             return
         if force or is_move(self.config, self.last_commanded, target):
             LOGGER.debug("%s: target %s%% (%s)", self.entry.title, target, decision.reason)
             self.last_commanded = target
             self._pending = dict.fromkeys(self.covers, target)
             self._attempts.clear()
-            self._reconciled.clear()
+            self._commanded.clear()
         elif reconcile:
             self._queue_misplaced(target, self.covers)
         self._drive_pending()
@@ -606,8 +613,6 @@ class BlindController:
                     goal,
                 )
                 self._pending[entity_id] = target
-                # Track what we send, so manual detection recognises its arrival.
-                self._reconciled[entity_id] = target
 
     @callback
     def _drive_pending(self) -> None:
@@ -632,6 +637,7 @@ class BlindController:
             moving = state.state in MOVING_STATES
             if not moving and current is not None and abs(current - goal) <= DELIVERY_TOLERANCE:
                 self._pending.pop(entity_id, None)
+                self._commanded[entity_id] = goal
                 self._attempts.pop(entity_id, None)
                 self._owned.discard(entity_id)
                 continue
@@ -657,6 +663,7 @@ class BlindController:
                 continue
             self._attempts[entity_id] = (now, count + 1)
             self._last_sent[entity_id] = now
+            self._commanded[entity_id] = goal
             self._awaiting.add(entity_id)
             context = Context()
             self._our_contexts.append(context.id)
@@ -700,11 +707,14 @@ class BlindController:
     def _is_ours(self, entity_id: str, new: State, position: int, previous: int | None) -> bool:
         if self._is_our_context(new.context):
             return True
-        target = self.last_commanded
-        if self.override is not None and self.override.source is OverrideSource.SERVICE:
-            target = self.override.position
-        targets = {t for t in (target, self._reconciled.get(entity_id)) if t is not None}
-        if any(abs(position - t) <= self.tolerance for t in targets):
+        target = self._commanded.get(entity_id)
+        if target is None:
+            target = self.last_commanded
+            if self.override is not None and self.override.source is OverrideSource.SERVICE:
+                target = self.override.position
+        if target is None:
+            return False
+        if abs(position - target) <= self.tolerance:
             return True
         # Intermediate positions reported while travelling toward the target.
         # A move that stops short and settles away from the target is treated
@@ -715,7 +725,7 @@ class BlindController:
             sent is not None
             and dt_util.utcnow() - sent < timedelta(seconds=COMMAND_GRACE)
             and previous is not None
-            and any(abs(position - t) < abs(previous - t) for t in targets)
+            and abs(position - target) < abs(previous - target)
         )
 
     @callback

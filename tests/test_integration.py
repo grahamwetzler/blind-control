@@ -1229,3 +1229,78 @@ async def test_reconcile_keeps_group_baseline(
         (other, 40),
         (COVER, 40),
     ]
+
+
+async def _reconcile_one_cover(hass: HomeAssistant, do_setup, sent, features=FEATURES, **opts):
+    """Restored command 50, target 45, cover at 100: reconcile sends 45 (or close)."""
+    entry = await do_setup(
+        subentries=[rule("Mostly", 45)], options=_options(min_delta=10, tolerance=3, **opts)
+    )
+    entry.runtime_data.last_commanded = 50  # as if the target moved by < min_delta
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    hass.states.async_set(COVER, "open", {"current_position": 100, "supported_features": features})
+    sent.clear()
+    return entry
+
+
+async def test_reconciled_cover_moved_back_to_group_baseline_is_manual(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Once reconciled to 45, a wall-switch move to the old baseline 50 is manual."""
+    do_setup, calls = setup
+    entry = await _reconcile_one_cover(hass, do_setup, calls)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    freezer.tick(timedelta(minutes=5))
+    hass.states.async_set(
+        COVER, "open", {"current_position": 50, "supported_features": FEATURES}, context=Context()
+    )
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is not None
+    assert entry.runtime_data.override.position == 50
+
+
+async def test_reconciled_target_survives_reload(hass: HomeAssistant, setup) -> None:
+    """A reconcile command still travelling across a reload is recognised on arrival."""
+    do_setup, calls = setup
+    hass.services.async_remove("cover", "set_cover_position")
+    hass.services.async_register("cover", "set_cover_position", calls.append)  # no state change
+    entry = await _reconcile_one_cover(hass, do_setup, calls)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45]
+    # Reloaded before the cover moved: the restored pending command is re-sent.
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in calls] == [45, 45]
+    # It reports its final position while still moving, with fresh contexts.
+    attrs = {"current_position": 45, "supported_features": FEATURES}
+    hass.states.async_set(COVER, "closing", attrs, context=Context())
+    hass.states.async_set(COVER, "open", attrs, context=Context())
+    await hass.async_block_till_done()
+    assert entry.runtime_data.override is None
+
+
+async def test_reconciled_open_close_cover_arrival_is_not_manual(
+    hass: HomeAssistant, setup
+) -> None:
+    """A cover without set_position is closed (goal 0) for a 45% target."""
+    do_setup, _ = setup
+    features = 3  # open | close
+    closes: list[ServiceCall] = []
+
+    async def close_cover(call: ServiceCall) -> None:
+        closes.append(call)
+        hass.states.async_set(COVER, "closing", {"supported_features": features}, context=Context())
+        hass.states.async_set(COVER, "closed", {"supported_features": features}, context=Context())
+
+    hass.services.async_register("cover", "close_cover", close_cover)
+    entry = await _reconcile_one_cover(hass, do_setup, [], features=features)
+    hass.states.async_set(COVER, "open", {"supported_features": features})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert len(closes) == 1
+    assert hass.states.get(COVER).state == "closed"
+    assert entry.runtime_data.override is None
