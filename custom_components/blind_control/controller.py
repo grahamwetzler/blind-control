@@ -398,12 +398,15 @@ class BlindController:
 
             @callback
             def _on_started(_: Event) -> None:
+                # A fired one-time listener is already gone; cancelling it on unload logs an error.
+                self._unsubs.remove(unsub_started)
                 self._started = True
                 self.evaluate("home_assistant_started", reconcile=True)
 
-            self._unsubs.append(
-                self.hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _on_started)
+            unsub_started = self.hass.bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STARTED, _on_started
             )
+            self._unsubs.append(unsub_started)
 
     async def async_unload(self) -> None:
         """Stop listening and persist state."""

@@ -1036,6 +1036,26 @@ async def test_ha_start_drives_cover_left_away_from_target(
     assert [c.data["position"] for c in calls] == [0]
 
 
+@pytest.mark.parametrize("started", [True, False])
+async def test_unload_after_setup_during_startup(
+    hass: HomeAssistant, setup, caplog: pytest.LogCaptureFixture, started: bool
+) -> None:
+    """Regression: the startup listener is only cancelled if it has not fired."""
+    do_setup, _ = setup
+    hass.set_state(CoreState.not_running)
+    entry = await do_setup()
+    if started:
+        hass.set_state(CoreState.running)
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_STARTED)
+        await hass.async_block_till_done()
+    before = hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STARTED, 0)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    after = hass.bus.async_listeners().get(EVENT_HOMEASSISTANT_STARTED, 0)
+    assert before - after == (0 if started else 1)
+    assert "Unable to remove unknown job listener" not in caplog.text
+
+
 async def test_restart_leaves_cover_under_manual_override(hass: HomeAssistant, setup) -> None:
     do_setup, calls = setup
     entry = await do_setup(subentries=[rule("Closed", 0)])
