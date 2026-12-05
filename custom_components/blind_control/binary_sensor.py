@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, ClassVar
 
 from homeassistant.components.binary_sensor import BinarySensorEntity
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .controller import BlindControlConfigEntry, BlindController
+from .engine import SUN_ANGLE_ATTRIBUTES, SUN_ATTRIBUTES
 from .entity import BlindControlEntity
 
 PARALLEL_UPDATES = 0
@@ -26,6 +27,9 @@ async def async_setup_entry(
 
 class SunInWindowSensor(BlindControlEntity, BinarySensorEntity):
     """On while the sun shines into the window."""
+
+    _unrecorded_attributes = SUN_ATTRIBUTES
+    _volatile_attributes: ClassVar[frozenset[str]] = SUN_ANGLE_ATTRIBUTES
 
     def __init__(self, controller: BlindController) -> None:
         """Initialise."""

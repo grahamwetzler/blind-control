@@ -1538,3 +1538,74 @@ async def test_failed_retarget_keeps_previous_goal(
     hass.states.async_set(COVER, "open", {**attrs, "current_position": 45}, context=Context())
     await hass.async_block_till_done()
     assert entry.runtime_data.override is None
+
+
+async def test_volatile_attributes_are_not_recorded(hass: HomeAssistant, setup) -> None:
+    entry = await setup[0]()
+    unrecorded = {
+        entity_id: hass.states.get(entity_id).state_info["unrecorded_attributes"]
+        for entity_id in (
+            "sensor.living_room_status",
+            "sensor.living_room_target_position",
+            "sensor.living_room_sun_shade_position",
+            "binary_sensor.living_room_sun_in_window",
+        )
+    }
+    status = entry.runtime_data.status_attributes()
+    assert set(status) - unrecorded["sensor.living_room_status"] == {
+        "reason",
+        "target_position",
+        "rule",
+        "oversteer",
+        "override",
+    }
+    assert "cover_positions" in unrecorded["sensor.living_room_target_position"]
+    sun_keys = set(entry.runtime_data.decision.sun.as_dict())
+    assert sun_keys <= unrecorded["binary_sensor.living_room_sun_in_window"]
+    assert sun_keys <= unrecorded["sensor.living_room_sun_shade_position"]
+
+
+async def test_noisy_condition_writes_state_only_on_change(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A condition entity updating every few seconds must not rewrite every entity."""
+    hass.states.async_set("sensor.lux", "100")
+    entry = await setup[0](
+        subentries=[
+            rule(
+                "Bright",
+                20,
+                conditions=[
+                    {"condition": "numeric_state", "entity_id": "sensor.lux", "above": 5000}
+                ],
+            )
+        ]
+    )
+    watched = {"sensor.living_room_status", "binary_sensor.living_room_sun_in_window"}
+    writes: list[str] = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda e: writes.append(e.data["entity_id"]) if e.data["entity_id"] in watched else None,
+    )
+
+    async def lux(value: int, seconds: float = 10) -> None:
+        freezer.tick(timedelta(seconds=seconds))
+        hass.states.async_set("sensor.lux", str(value))
+        await hass.async_block_till_done()
+
+    for value in range(200, 1200, 100):  # 100 s of evaluations, nothing visible changes
+        await lux(value)
+    assert entry.runtime_data.last_trigger == "state change: sensor.lux"  # it did evaluate
+    assert writes == []
+    assert hass.states.get("sensor.living_room_status").attributes["trigger"] == "setup"
+
+    await lux(20000)  # the decision changes: written at once
+    assert writes == ["sensor.living_room_status"]
+    assert hass.states.get("sensor.living_room_status").state == "rule"
+
+    writes.clear()
+    await lux(20001, seconds=301)  # volatile attributes are refreshed once per update interval
+    assert sorted(writes) == sorted(watched)
+    assert hass.states.get("sensor.living_room_status").attributes["trigger"] == (
+        "state change: sensor.lux"
+    )

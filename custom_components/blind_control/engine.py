@@ -346,6 +346,15 @@ class SunState:
         }
 
 
+# Keys of SunState.as_dict(), and those that change with every movement of the sun.
+SUN_ATTRIBUTES: frozenset[str] = frozenset(
+    {"azimuth", "elevation", "in_window", "detail", "profile_angle", "shade_position"}
+)
+SUN_ANGLE_ATTRIBUTES: frozenset[str] = frozenset(
+    {"azimuth", "elevation", "detail", "profile_angle"}
+)
+
+
 @dataclass(frozen=True, slots=True)
 class RuleStatus:
     """Evaluation result of one rule."""
