@@ -1609,3 +1609,20 @@ async def test_noisy_condition_writes_state_only_on_change(
     assert hass.states.get("sensor.living_room_status").attributes["trigger"] == (
         "state change: sensor.lux"
     )
+
+
+async def test_moving_cover_does_not_rewrite_sensors(hass: HomeAssistant, setup) -> None:
+    """Position reports while a cover travels must not write a state each."""
+    await setup[0]()
+    watched = {"sensor.living_room_status", "sensor.living_room_target_position"}
+    writes: list[str] = []
+    hass.bus.async_listen(
+        "state_changed",
+        lambda e: writes.append(e.data["entity_id"]) if e.data["entity_id"] in watched else None,
+    )
+    for pos in (90, 80, 70):
+        hass.states.async_set(
+            COVER, "closing", {"current_position": pos, "supported_features": FEATURES}
+        )
+        await hass.async_block_till_done()
+    assert writes == []

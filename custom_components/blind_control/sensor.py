@@ -81,7 +81,7 @@ class StatusSensor(BlindSensor):
         }
     )
     _volatile_attributes: ClassVar[frozenset[str]] = frozenset(
-        {"sun", "evaluated_at", "trigger", "next_evaluation"}
+        {"sun", "cover_positions", "evaluated_at", "trigger", "next_evaluation"}
     )
 
 
@@ -89,6 +89,8 @@ class TargetPositionSensor(BlindSensor):
     """Target position; live cover positions are not recorded."""
 
     _unrecorded_attributes = frozenset({"cover_positions"})
+    # Reported many times while a cover moves.
+    _volatile_attributes: ClassVar[frozenset[str]] = frozenset({"cover_positions"})
 
 
 class SunShadePositionSensor(BlindSensor):
