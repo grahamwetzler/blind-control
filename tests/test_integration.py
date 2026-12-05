@@ -1727,3 +1727,39 @@ async def test_move_toward_completed_earlier_goal_is_manual(
     assert override.source.value == "manual"
     await _wait_for_recheck(hass, freezer)
     assert [c.data["position"] for c in sent] == [0, 40]
+
+
+async def test_every_replaced_command_is_recognised(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: two retargets before any movement keep the first goal known."""
+    do_setup, _ = setup
+    sent = _recording_cover(hass)
+    entry = await do_setup()
+    await _override(hass, entry, position=0)
+    freezer.tick(timedelta(seconds=1))
+    await _override(hass, entry, position=80)
+    freezer.tick(timedelta(seconds=1))
+    await _override(hass, entry, position=50)
+    assert [c.data["position"] for c in sent] == [0, 80, 50]
+    # It carries out the command to 0, past 50.
+    await _report_positions(hass, freezer, tuple(range(95, -1, -5)))
+    assert entry.runtime_data.override.source.value == "service"  # not manual
+    await _wait_for_recheck(hass, freezer)
+    assert [c.data["position"] for c in sent] == [0, 80, 50, 50]
+
+
+async def test_move_toward_replaced_goal_after_reaching_it_is_manual(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: once the cover finished a replaced command, it is forgotten."""
+    entry, sent = await _retarget_before_movement(hass, setup, freezer, detect_manual=True)
+    await _report_positions(hass, freezer, (50, 0))  # finishes the replaced command
+    entry.runtime_data.evaluate("test", force=True)  # sent back to 100
+    await hass.async_block_till_done()
+    assert [c.data["position"] for c in sent] == [0, 100, 100]
+    await _report_positions(hass, freezer, (50, 100))  # reaches 100
+    await _report_positions(hass, freezer, (80, 60))  # someone closes it
+    override = entry.runtime_data.override
+    assert override is not None
+    assert override.source.value == "manual"

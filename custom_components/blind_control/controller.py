@@ -259,11 +259,12 @@ class BlindController:
         # which goal.
         self._last_sent: dict[str, datetime] = {}
         self._sent_goal: dict[str, int] = {}
-        # A command (sent at, goal) that a newer one replaced before the cover
-        # finished it. Covers that never report opening/closing may still be
-        # carrying it out: movement toward it is ours for COMMAND_GRACE, and
-        # the cover is checked again after that (see _recheck).
-        self._superseded: dict[str, tuple[datetime, int]] = {}
+        # Commands (sent at, goal) that newer ones replaced before the cover
+        # finished them. Covers that never report opening/closing may still be
+        # carrying one out: movement toward it is ours for COMMAND_GRACE or
+        # until the cover reaches it, and the cover is checked again after
+        # that (see _recheck).
+        self._superseded: dict[str, list[tuple[datetime, int]]] = {}
         self._rechecks: dict[str, CALLBACK_TYPE] = {}
         # Covers whose current movement was started by us; cleared on settle.
         self._owned: set[str] = set()
@@ -723,10 +724,10 @@ class BlindController:
                 current is None or abs(current - self._sent_goal[entity_id]) > DELIVERY_TOLERANCE
             ):
                 # Replacing a command the cover has not finished.
-                self._superseded[entity_id] = (
-                    self._last_sent[entity_id],
-                    self._sent_goal[entity_id],
-                )
+                self._superseded[entity_id] = [
+                    *self._replaced(entity_id, now),
+                    (self._last_sent[entity_id], self._sent_goal[entity_id]),
+                ]
                 self._schedule_recheck(entity_id)
             previous_sent_goal = self._sent_goal.get(entity_id)
             self._last_sent[entity_id] = now
@@ -790,6 +791,16 @@ class BlindController:
             and now - sent < timedelta(seconds=COMMAND_GRACE)
             and abs(other - goal) > DELIVERY_TOLERANCE
         )
+
+    def _replaced(self, entity_id: str, now: datetime) -> list[tuple[datetime, int]]:
+        """Replaced commands to a cover that it may still be carrying out."""
+        cutoff = now - timedelta(seconds=COMMAND_GRACE)
+        replaced = [r for r in self._superseded.get(entity_id, ()) if r[0] > cutoff]
+        if replaced:
+            self._superseded[entity_id] = replaced
+        else:
+            self._superseded.pop(entity_id, None)
+        return replaced
 
     @callback
     def _schedule_recheck(self, entity_id: str) -> None:
@@ -885,11 +896,9 @@ class BlindController:
         ):
             return True
         # Still carrying out a command we replaced before it finished.
-        replaced = self._superseded.get(entity_id)
-        return (
-            replaced is not None
-            and now - replaced[0] < grace
-            and abs(position - replaced[1]) < abs(previous - replaced[1])
+        return any(
+            abs(position - goal) < abs(previous - goal)
+            for _, goal in self._replaced(entity_id, now)
         )
 
     @callback
@@ -957,6 +966,13 @@ class BlindController:
                 self.evaluate("manual change outranked by override", force=True)
             self._unreconciled.discard(entity_id)
             return
+
+        # A replaced command the cover has now finished: a later move toward
+        # its goal is someone else's.
+        if replaced := self._replaced(entity_id, dt_util.utcnow()):
+            self._superseded[entity_id] = [
+                r for r in replaced if abs(position - r[1]) > DELIVERY_TOLERANCE
+            ]
 
         # First position of a cover that had none when we started.
         if entity_id in self._unreconciled and self._started:
