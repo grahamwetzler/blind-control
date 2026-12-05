@@ -1763,3 +1763,24 @@ async def test_move_toward_replaced_goal_after_reaching_it_is_manual(
     override = entry.runtime_data.override
     assert override is not None
     assert override.source.value == "manual"
+
+
+async def test_replaced_goal_passed_without_report_is_forgotten(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: a replaced goal the cover moved past is forgotten too."""
+    do_setup, _ = setup
+    sent = _recording_cover(hass)
+    entry = await do_setup()
+    await _override(hass, entry, position=0)
+    freezer.tick(timedelta(seconds=1))
+    await _override(hass, entry, position=80)
+    freezer.tick(timedelta(seconds=1))
+    await _override(hass, entry, position=50)
+    assert [c.data["position"] for c in sent] == [0, 80, 50]
+    await _report_positions(hass, freezer, (95, 75))  # passes 80, heading for 0
+    assert entry.runtime_data.override.source.value == "service"
+    await _report_positions(hass, freezer, (80,))  # someone moves it up
+    override = entry.runtime_data.override
+    assert override.source.value == "manual"
+    assert override.position == 80

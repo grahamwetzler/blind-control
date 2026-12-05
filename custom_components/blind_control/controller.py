@@ -967,11 +967,15 @@ class BlindController:
             self._unreconciled.discard(entity_id)
             return
 
-        # A replaced command the cover has now finished: a later move toward
-        # its goal is someone else's.
+        # A replaced goal the cover has reached or moved past: a later move
+        # toward it is someone else's.
         if replaced := self._replaced(entity_id, dt_util.utcnow()):
+            previous = cover_position(old) if old is not None else None
+            low, high = sorted((position, position if previous is None else previous))
             self._superseded[entity_id] = [
-                r for r in replaced if abs(position - r[1]) > DELIVERY_TOLERANCE
+                r
+                for r in replaced
+                if abs(position - r[1]) > DELIVERY_TOLERANCE and not low <= r[1] <= high
             ]
 
         # First position of a cover that had none when we started.
