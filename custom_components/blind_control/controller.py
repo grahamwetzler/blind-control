@@ -40,6 +40,7 @@ from homeassistant.helpers import condition, config_validation as cv
 from homeassistant.helpers.event import (
     TrackTemplate,
     TrackTemplateResultInfo,
+    async_call_later,
     async_track_point_in_utc_time,
     async_track_state_change_event,
     async_track_template_result,
@@ -254,8 +255,16 @@ class BlindController:
         # Per cover target that has not been reached yet, and send attempts.
         self._pending: dict[str, int] = {}
         self._attempts: dict[str, tuple[datetime, int]] = {}
-        # When each cover was last commanded (survives target changes).
+        # When each cover was last commanded (survives target changes), and to
+        # which goal.
         self._last_sent: dict[str, datetime] = {}
+        self._sent_goal: dict[str, int] = {}
+        # A command (sent at, goal) that a newer one replaced before the cover
+        # finished it. Covers that never report opening/closing may still be
+        # carrying it out: movement toward it is ours for COMMAND_GRACE, and
+        # the cover is checked again after that (see _recheck).
+        self._superseded: dict[str, tuple[datetime, int]] = {}
+        self._rechecks: dict[str, CALLBACK_TYPE] = {}
         # Covers whose current movement was started by us; cleared on settle.
         self._owned: set[str] = set()
         # Covers commanded (at _last_sent) whose movement is not observed yet.
@@ -419,6 +428,9 @@ class BlindController:
         if self._unsub_timer:
             self._unsub_timer()
             self._unsub_timer = None
+        for cancel in self._rechecks.values():
+            cancel()
+        self._rechecks.clear()
         for checker in self._checkers.values():
             if unload := getattr(checker, "async_unload", None):
                 unload()
@@ -673,7 +685,14 @@ class BlindController:
             goal = target if positionable else (100 if target >= 50 else 0)
             current = cover_position(state)
             moving = state.state in MOVING_STATES
-            if not moving and current is not None and abs(current - goal) <= DELIVERY_TOLERANCE:
+            if (
+                not moving
+                and current is not None
+                and abs(current - goal) <= DELIVERY_TOLERANCE
+                # A cover that never reports opening/closing looks settled at
+                # its start position until it reports its first move.
+                and not self._sent_elsewhere(entity_id, goal, now)
+            ):
                 self._pending.pop(entity_id, None)
                 self._commanded[entity_id] = goal
                 self._attempts.pop(entity_id, None)
@@ -700,7 +719,18 @@ class BlindController:
                     self._attempts[entity_id] = (now, count + 1)
                 continue
             self._attempts[entity_id] = (now, count + 1)
+            if self._sent_elsewhere(entity_id, goal, now) and (
+                current is None or abs(current - self._sent_goal[entity_id]) > DELIVERY_TOLERANCE
+            ):
+                # Replacing a command the cover has not finished.
+                self._superseded[entity_id] = (
+                    self._last_sent[entity_id],
+                    self._sent_goal[entity_id],
+                )
+                self._schedule_recheck(entity_id)
+            previous_sent_goal = self._sent_goal.get(entity_id)
             self._last_sent[entity_id] = now
+            self._sent_goal[entity_id] = goal
             previous_goal = self._commanded.get(entity_id)
             self._commanded[entity_id] = goal
             self._awaiting.add(entity_id)
@@ -714,7 +744,7 @@ class BlindController:
                 data = {ATTR_ENTITY_ID: entity_id}
             LOGGER.debug("%s: %s %s -> %s", self.entry.title, service, entity_id, goal)
             self.hass.async_create_task(
-                self._async_call(service, data, context, now, previous_goal),
+                self._async_call(service, data, context, now, previous_goal, previous_sent_goal),
                 f"{DOMAIN} move {entity_id}",
             )
 
@@ -725,6 +755,7 @@ class BlindController:
         context: Context,
         sent: datetime,
         previous_goal: int | None,
+        previous_sent_goal: int | None,
     ) -> None:
         entity_id = data[ATTR_ENTITY_ID]
         try:
@@ -740,10 +771,83 @@ class BlindController:
             # The cover keeps heading to the goal it had before this command.
             if self._last_sent.get(entity_id) == sent:
                 self._awaiting.discard(entity_id)
+                if previous_sent_goal is None:
+                    self._sent_goal.pop(entity_id, None)
+                else:
+                    self._sent_goal[entity_id] = previous_sent_goal
                 if previous_goal is None:
                     self._commanded.pop(entity_id, None)
                 else:
                     self._commanded[entity_id] = previous_goal
+
+    def _sent_elsewhere(self, entity_id: str, goal: int, now: datetime) -> bool:
+        """Whether our latest command, still recent, sent the cover to another goal."""
+        sent = self._last_sent.get(entity_id)
+        other = self._sent_goal.get(entity_id)
+        return (
+            sent is not None
+            and other is not None
+            and now - sent < timedelta(seconds=COMMAND_GRACE)
+            and abs(other - goal) > DELIVERY_TOLERANCE
+        )
+
+    @callback
+    def _schedule_recheck(self, entity_id: str) -> None:
+        if cancel := self._rechecks.pop(entity_id, None):
+            cancel()
+
+        @callback
+        def _fired(_now: datetime) -> None:
+            self._rechecks.pop(entity_id, None)
+            self._recheck(entity_id)
+
+        self._rechecks[entity_id] = async_call_later(
+            self.hass, timedelta(seconds=COMMAND_GRACE + 1), _fired
+        )
+
+    @callback
+    def _recheck(self, entity_id: str) -> None:
+        """Drive again a cover that finished a replaced command instead of ours.
+
+        Covers that never report opening/closing give no sign of when they
+        stop, so this runs once, when the replaced command would be done.
+        """
+        d = self.decision
+        target = self.last_commanded
+        if (
+            not self._started
+            or target is None
+            or d is None
+            or d.position is None
+            or (
+                d.source is Source.OVERRIDE
+                and d.override is not None
+                and d.override.source is OverrideSource.MANUAL
+            )
+            or (state := self.hass.states.get(entity_id)) is None
+            or state.state in MOVING_STATES
+            or (position := cover_position(state)) is None
+        ):
+            return
+        features = int(state.attributes.get(ATTR_SUPPORTED_FEATURES, 0))
+        positionable = bool(features & CoverEntityFeature.SET_POSITION)
+        goal = target if positionable else (100 if target >= 50 else 0)
+        sent_goal = self._sent_goal.get(entity_id)
+        if (
+            abs(position - goal) <= DELIVERY_TOLERANCE
+            or sent_goal is None
+            or abs(sent_goal - goal) > DELIVERY_TOLERANCE  # since sent elsewhere
+        ):
+            return
+        LOGGER.debug(
+            "%s: %s is at %s%%, not %s%%, after a replaced command; driving it again",
+            self.entry.title,
+            entity_id,
+            position,
+            goal,
+        )
+        self._pending[entity_id] = target
+        self._drive_pending()
 
     def _is_our_context(self, ctx: Context) -> bool:
         """Whether a state change was caused (directly or not) by our command."""
@@ -769,12 +873,23 @@ class BlindController:
         # A move that stops short and settles away from the target is treated
         # as manual on purpose: usually someone pressed stop, and retrying
         # would undo that.
+        now = dt_util.utcnow()
+        grace = timedelta(seconds=COMMAND_GRACE)
+        if previous is None:
+            return False
         sent = self._last_sent.get(entity_id)
-        return (
+        if (
             sent is not None
-            and dt_util.utcnow() - sent < timedelta(seconds=COMMAND_GRACE)
-            and previous is not None
+            and now - sent < grace
             and abs(position - target) < abs(previous - target)
+        ):
+            return True
+        # Still carrying out a command we replaced before it finished.
+        replaced = self._superseded.get(entity_id)
+        return (
+            replaced is not None
+            and now - replaced[0] < grace
+            and abs(position - replaced[1]) < abs(previous - replaced[1])
         )
 
     @callback

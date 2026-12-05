@@ -13,7 +13,7 @@ from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
 )
 
-from custom_components.blind_control.const import DEFAULTS, DOMAIN
+from custom_components.blind_control.const import COMMAND_GRACE, DEFAULTS, DOMAIN
 from homeassistant.config_entries import ConfigSubentryData
 from homeassistant.const import EVENT_HOMEASSISTANT_STARTED
 from homeassistant.core import Context, CoreState, HomeAssistant, ServiceCall
@@ -1626,3 +1626,104 @@ async def test_moving_cover_does_not_rewrite_sensors(hass: HomeAssistant, setup)
         )
         await hass.async_block_till_done()
     assert writes == []
+
+
+def _recording_cover(hass: HomeAssistant) -> list[ServiceCall]:
+    """Replace set_cover_position with one that records calls and moves nothing."""
+    hass.services.async_remove("cover", "set_cover_position")
+    sent: list[ServiceCall] = []
+    hass.services.async_register("cover", "set_cover_position", sent.append)
+    return sent
+
+
+async def _report_positions(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, positions: tuple[int, ...]
+) -> None:
+    """Report positions every 1.2 s with state 'open', like a cover that never
+    reports opening/closing."""
+    for position in positions:
+        freezer.tick(timedelta(seconds=1.2))
+        hass.states.async_set(
+            COVER,
+            "open",
+            {"current_position": position, "supported_features": FEATURES},
+            context=Context(),
+        )
+        await hass.async_block_till_done()
+
+
+async def _wait_for_recheck(hass: HomeAssistant, freezer: FrozenDateTimeFactory) -> None:
+    freezer.tick(timedelta(seconds=COMMAND_GRACE))
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+
+async def _retarget_before_movement(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory, *, detect_manual: bool
+):
+    """Command 0, then retarget to 100 before the cover reports any movement."""
+    do_setup, _ = setup
+    sent = _recording_cover(hass)
+    entry = await do_setup(options=_options(detect_manual=detect_manual))
+    assert not sent  # default 100, cover already at 100
+    await _override(hass, entry, position=0)
+    freezer.tick(timedelta(seconds=3))
+    await _clear(hass, entry)
+    return entry, sent
+
+
+@pytest.mark.parametrize("detect_manual", [False, True])
+async def test_retarget_before_movement_is_sent(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory, detect_manual: bool
+) -> None:
+    """Regression: a new target equal to the start position is not 'delivered'.
+
+    A Tuya/Zigbee shade whose state stays 'open' while it travels looks settled
+    at its start position until it reports its first move.
+    """
+    entry, sent = await _retarget_before_movement(hass, setup, freezer, detect_manual=detect_manual)
+    assert [c.data["position"] for c in sent] == [0, 100]
+    # The shade carries out the command to 0 all the same: that is ours.
+    await _report_positions(hass, freezer, tuple(range(95, -1, -5)))
+    assert entry.runtime_data.override is None
+    assert [c.data["position"] for c in sent] == [0, 100]
+    # Checked again once the replaced command would be done.
+    await _wait_for_recheck(hass, freezer)
+    assert [c.data["position"] for c in sent] == [0, 100, 100]
+
+
+async def test_echoed_target_then_closing_is_rechecked(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """Regression: a cover that reports the new target, then closes anyway, is retried."""
+    _, sent = await _retarget_before_movement(hass, setup, freezer, detect_manual=False)
+    await _report_positions(hass, freezer, (98, 100, *range(95, -1, -5)))
+    await _wait_for_recheck(hass, freezer)
+    assert [c.data["position"] for c in sent] == [0, 100, 100]
+
+
+async def test_replaced_command_not_carried_out_is_not_rechecked(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A cover that obeys the new target is left alone at the recheck."""
+    _, sent = await _retarget_before_movement(hass, setup, freezer, detect_manual=True)
+    await _wait_for_recheck(hass, freezer)
+    assert [c.data["position"] for c in sent] == [0, 100]
+
+
+async def test_move_toward_completed_earlier_goal_is_manual(
+    hass: HomeAssistant, setup, freezer: FrozenDateTimeFactory
+) -> None:
+    """A command the cover finished is not replaced: moving back toward it is manual."""
+    do_setup, _ = setup
+    sent = _recording_cover(hass)
+    entry = await do_setup()
+    await _override(hass, entry, position=0)
+    await _report_positions(hass, freezer, (50, 0))
+    await _override(hass, entry, position=40)
+    await _report_positions(hass, freezer, (20, 10, 5))  # someone reverses it
+    override = entry.runtime_data.override
+    assert override is not None
+    assert override.source.value == "manual"
+    await _wait_for_recheck(hass, freezer)
+    assert [c.data["position"] for c in sent] == [0, 40]
