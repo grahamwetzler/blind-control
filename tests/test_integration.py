@@ -503,6 +503,7 @@ async def test_new_target_while_moving_is_sent(
     await hass.services.async_call(
         DOMAIN, "set_override", {"config_entry_id": entry.entry_id, "position": 10}, blocking=True
     )
+    await hass.async_block_till_done()
     assert sent[-1].data["position"] == 10
 
 
@@ -519,6 +520,7 @@ async def test_passing_new_target_while_moving_is_not_delivered(hass: HomeAssist
     await hass.services.async_call(
         DOMAIN, "set_override", {"config_entry_id": entry.entry_id, "position": 50}, blocking=True
     )
+    await hass.async_block_till_done()
     assert sent[-1].data["position"] == 50
 
 
@@ -653,6 +655,7 @@ async def test_ownership_survives_unavailable_blip(hass: HomeAssistant, setup) -
     await hass.services.async_call(
         DOMAIN, "set_override", {"config_entry_id": entry.entry_id, "position": 10}, blocking=True
     )
+    await hass.async_block_till_done()
     assert sent[-1].data["position"] == 10
 
 
@@ -760,6 +763,7 @@ async def test_child_context_movement_is_owned(
     await hass.services.async_call(
         DOMAIN, "set_override", {"config_entry_id": entry.entry_id, "position": 10}, blocking=True
     )
+    await hass.async_block_till_done()
     assert sent[-1].data["position"] == 10
 
 
@@ -776,6 +780,7 @@ async def test_unknown_before_movement_keeps_claim(hass: HomeAssistant, setup) -
     await hass.services.async_call(
         DOMAIN, "set_override", {"config_entry_id": entry.entry_id, "position": 10}, blocking=True
     )
+    await hass.async_block_till_done()
     assert sent[-1].data["position"] == 10
 
 
